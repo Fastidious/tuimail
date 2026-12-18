@@ -55,7 +55,7 @@ use ratatui::crossterm::{
         PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::supports_keyboard_enhancement,
+    terminal::{Clear, ClearType, supports_keyboard_enhancement},
 };
 
 use app::{App, Options, Settings};
@@ -287,10 +287,12 @@ fn start() -> io::Result<()> {
         }
     }
 
-    // Ask what the terminal can draw before anything else reads its input;
-    // with fewer than true colours, pictures are half-blocks.
-    let mut picker = images.picker();
+    // Ask what the terminal can draw before anything else reads its input,
+    // but on the alternate screen: some terminals (macOS Terminal) print the
+    // question as text, which would otherwise be there after quitting. With
+    // fewer than true colours, pictures are half-blocks.
     let mut terminal = ratatui::init();
+    let mut picker = images.picker();
     if app.depth != color::Depth::True
         && let Some(p) = picker.as_mut()
     {
@@ -302,6 +304,9 @@ fn start() -> io::Result<()> {
     app.in_tmux = std::env::var_os("TMUX").is_some();
     let enhanced = supports_keyboard_enhancement().unwrap_or(false);
     let mut out = io::stdout();
+    // Wipe whatever the questions left. Not terminal.clear(), which asks the
+    // terminal where its cursor is and fails if there's no answer.
+    execute!(out, Clear(ClearType::All))?;
     execute!(out, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange, SetCursorStyle::SteadyBar)?;
     if enhanced {
         execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
