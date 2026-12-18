@@ -24,9 +24,6 @@ use crate::data::{Message, Role, Store};
 use crate::glyphs::Glyphs;
 use crate::theme::{Palette, Theme};
 
-/// The widest a line of text gets, for comfortable reading.
-const MEASURE: u16 = 78;
-
 pub struct ReaderOut {
     pub max: u16,
     pub page: u16,
@@ -47,8 +44,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme, g: &Glyphs
     let opened = app.unsealed(id);
     let m = opened.as_ref().unwrap_or(&st.messages[id]);
 
-    let room = area.width.saturating_sub(6);
-    let cw = room.min(MEASURE).max(room.min(20));
+    // Text fills the pane, less a margin on each side.
+    let cw = area.width.saturating_sub(6);
     let cx = area.x + 3;
 
     let mut doc = Doc::default();

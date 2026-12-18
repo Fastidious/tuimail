@@ -499,6 +499,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_message_wraps_to_the_pane() {
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        let id = a.msg_ids()[0];
+        let para = "flowing ".repeat(60);
+        let m = &mut a.store.messages[id];
+        m.body = para.trim_end().to_string();
+        m.html_body = Some(format!("<p>{para}</p>"));
+        a.sel = Some(id);
+        for html in [false, true] {
+            a.settings.prefer_html = html;
+            let shown = a.shows_html(&a.store.messages[id]);
+            assert_eq!(shown, html);
+            for w in [80u16, 120, 220] {
+                let screen = render_text(&mut a, w, 60);
+                let room = a.hits.reader_area.width as usize - 6;
+                let full = screen.lines().map(|l| l.matches("flowing").count()).max().unwrap_or(0);
+                // As many words as fit, the last without its space.
+                assert_eq!(full, (room + 1) / 8, "html {html}, {w} wide, room {room}:\n{screen}");
+            }
+        }
+    }
+
+    #[test]
     fn every_theme_renders_at_every_size() {
         let sizes = [(40, 10), (63, 20), (80, 24), (99, 30), (132, 43), (220, 70)];
         for theme in 0..THEMES.len() {
