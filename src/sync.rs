@@ -21,10 +21,11 @@ use crate::account::{Account, Login};
 use crate::cache::{Cache, FolderRow, MessageRow, Wanted, role_name};
 use crate::data::Role;
 use crate::flowed::Flow;
+use crate::mend::Mended;
 use crate::mime;
 use crate::smtp::{self, SendError};
 
-type Session = async_imap::Session<TlsStream<TcpStream>>;
+type Session = async_imap::Session<Mended<TlsStream<TcpStream>>>;
 
 /// What the UI asks a worker to do.
 #[derive(Debug)]
@@ -376,7 +377,22 @@ impl Fail {
 
 impl From<async_imap::error::Error> for Fail {
     fn from(e: async_imap::error::Error) -> Self {
-        Fail::Net(e.to_string())
+        Fail::Net(said(&e))
+    }
+}
+
+/// An error in words. The library quotes the answer it couldn't read, which
+/// can be someone's mail: that never goes to the screen or the log.
+fn said(e: &async_imap::error::Error) -> String {
+    use async_imap::error::Error;
+    const UNREADABLE: &str = "the server sent something tuimail can't read";
+    match e {
+        Error::Io(e) => {
+            let text = e.to_string();
+            if text.contains("during parsing of") { UNREADABLE.into() } else { text }
+        }
+        Error::Parse(_) => UNREADABLE.into(),
+        e => e.to_string(),
     }
 }
 
@@ -397,13 +413,16 @@ async fn connect(account: &Account, how: &Login) -> Result<Session, Fail> {
     let tcp = if account.starttls() {
         let mut plain = async_imap::Client::new(tcp);
         plain.read_response().await?.ok_or(Fail::Net("no greeting".into()))?;
-        plain.run_command_and_check_ok("STARTTLS", None).await.map_err(|e| Fail::Net(format!("STARTTLS: {e}")))?;
+        plain
+            .run_command_and_check_ok("STARTTLS", None)
+            .await
+            .map_err(|e| Fail::Net(format!("STARTTLS: {}", said(&e))))?;
         plain.into_inner()
     } else {
         tcp
     };
     let tls = crate::net::tls(tcp, &account.host, account.ca_file.as_deref()).await.map_err(Fail::Net)?;
-    let mut client = async_imap::Client::new(tls);
+    let mut client = async_imap::Client::new(Mended::new(tls));
     if !account.starttls() {
         client.read_response().await?.ok_or(Fail::Net("no greeting".into()))?;
     }
@@ -430,7 +449,7 @@ async fn connect(account: &Account, how: &Login) -> Result<Session, Fail> {
             account.host,
             m.trim()
         ))),
-        Err((e, _)) => Err(Fail::Net(e.to_string())),
+        Err((e, _)) => Err(e.into()),
     }
 }
 
@@ -438,7 +457,6 @@ fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
-/// "1,3,5:9" from a list of UIDs.
 /// The list's line for a message: the start of its text.
 fn preview_of(body: &str) -> String {
     let mut preview = crate::data::snippet_of(body);
@@ -454,6 +472,7 @@ fn with_flow(parts: &[mime::Part], flow: Flow) -> Vec<mime::Part> {
     parts.iter().map(|p| if p.kind == 'p' { mime::Part { flow, ..p.clone() } } else { p.clone() }).collect()
 }
 
+/// "1,3,5:9" from a list of UIDs.
 pub fn uid_set(uids: &[u32]) -> String {
     let mut v: Vec<u32> = uids.to_vec();
     v.sort_unstable();
@@ -1972,6 +1991,65 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// One message the library can't read, between two it can: all three
+    /// arrive, and the connection goes on.
+    #[test]
+    fn one_odd_message_doesnt_stop_the_rest() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let odd = "* 2 FETCH (UID 12 FLAGS () BODYSTRUCTURE ((\"TEXT\" \"PLAIN\" () NIL NIL NIL 40 NIL)\
+                   (\"IMAGE\" \"PNG\" (\"NAME\" \"a \"b\".png\") NIL NIL \"BASE64\" 9) \"MIXED\"))\r\n";
+        let talk = |mended: bool| {
+            rt.block_on(async move {
+                let (client, server) = tokio::io::duplex(64);
+                let srv = tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(server);
+                    let mut r = BufReader::new(r);
+                    w.write_all(b"* OK ready\r\n").await.unwrap();
+                    let mut line = String::new();
+                    while r.read_line(&mut line).await.unwrap_or(0) > 0 {
+                        let tag = line.split(' ').next().unwrap().to_string();
+                        let mut say = String::new();
+                        if line.contains("FETCH") {
+                            say += "* 1 FETCH (UID 11 FLAGS ())\r\n";
+                            say += odd;
+                            say += "* 3 FETCH (UID 13 FLAGS ())\r\n";
+                        }
+                        say += &format!("{tag} OK done\r\n");
+                        if w.write_all(say.as_bytes()).await.is_err() {
+                            return;
+                        }
+                        line.clear();
+                    }
+                });
+                // The same either way, so the test shows what the mending does.
+                let got = if mended {
+                    let mut c = async_imap::Client::new(Mended::new(client));
+                    c.read_response().await.unwrap();
+                    let mut s = c.login("ada", "pw").await.map_err(|e| e.0).unwrap();
+                    let got: Result<Vec<Fetch>, _> = s.uid_fetch("1:*", "(UID)").await.unwrap().try_collect().await;
+                    s.noop().await.expect("the connection goes on");
+                    got
+                } else {
+                    let mut c = async_imap::Client::new(client);
+                    c.read_response().await.unwrap();
+                    let mut s = c.login("ada", "pw").await.map_err(|e| e.0).unwrap();
+                    s.uid_fetch("1:*", "(UID)").await.unwrap().try_collect().await
+                };
+                srv.abort();
+                got
+            })
+        };
+        let error = talk(false).expect_err("by itself, the library gives up");
+        assert!(error.to_string().contains("PLAIN"), "and quotes the mail: {error}");
+        assert_eq!(said(&error), "the server sent something tuimail can't read");
+        let got = talk(true).unwrap();
+        assert_eq!(got.iter().filter_map(|f| f.uid).collect::<Vec<_>>(), [11, 12, 13]);
+        let l = mime::layout(got[1].bodystructure().unwrap());
+        assert_eq!(l.plain.unwrap().section, "1");
+        assert_eq!(l.attachments.len(), 1);
     }
 
     async fn session(a: &Account, pw: &str) -> Session {

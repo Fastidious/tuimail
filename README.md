@@ -277,7 +277,10 @@ quieter marks) in all six looks.
 
 `tuimail --log FILE` writes what it does (connections, syncs, what each
 server answered) without any mail, name, address or password in it, so it
-can be shared in a bug report. If tuimail meets a bug, it puts the terminal
+can be shared in a bug report. When a server describes a message in a way
+that breaks the standard, tuimail mends what it can and carries on, and the
+log notes the shape of what was wrong, without its words. If tuimail meets a
+bug, it puts the terminal
 back as it was and writes a short report in `crashes/` in its data folder
 (`~/Library/Application Support/tuimail` or `~/.local/share/tuimail`),
 again with no mail in it. A bug in one account's sync stops only that

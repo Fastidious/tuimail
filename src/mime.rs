@@ -247,6 +247,9 @@ fn walk(bs: &BodyStructure<'_>, prefix: &str, depth: usize, out: &mut Layout) {
             let mime = format!("{}/{}", common.ty.ty, common.ty.subtype).to_ascii_lowercase();
             let disposition = common.disposition.as_ref();
             let attached = disposition.is_some_and(|d| d.ty.eq_ignore_ascii_case("attachment"));
+            if mime == crate::mend::EMPTY_PART {
+                return;
+            }
             let name = disposition
                 .and_then(|d| param(&d.params, "filename"))
                 .or_else(|| param(&common.ty.params, "name"))
@@ -268,7 +271,8 @@ fn walk(bs: &BodyStructure<'_>, prefix: &str, depth: usize, out: &mut Layout) {
                 name,
                 mime: mime.clone(),
             };
-            let is_text = matches!(bs, BodyStructure::Text { .. });
+            // By its type: text whose line count is missing isn't a Text here.
+            let is_text = common.ty.ty.eq_ignore_ascii_case("text");
             if is_text && !attached && mime == "text/plain" && out.plain.is_none() {
                 out.plain = Some(Part { kind: 'p', ..part });
             } else if is_text && !attached && mime == "text/html" && out.html.is_none() {

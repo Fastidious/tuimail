@@ -28,6 +28,7 @@ mod lists;
 mod live;
 mod log;
 mod markdown;
+mod mend;
 mod mime;
 mod net;
 mod notify;
