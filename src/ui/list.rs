@@ -93,7 +93,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
         area,
         right,
         focused: app.focus == Focus::List,
-        unified: folder.role.is_unified() || app.search.is_some(),
+        unified: app.mixes_accounts(),
         sent_view: app.search.is_none() && matches!(folder.role, Role::Sent | Role::Drafts),
     };
 

@@ -20,7 +20,7 @@ use crate::pictures::View;
 use super::rich::{self, Doc};
 use super::{account_color, bold, fg, fmt, is_mono, italic, paint, pill_style};
 use crate::app::{App, Target};
-use crate::data::{Message, Role, Store};
+use crate::data::{Account, Message, Role, Store};
 use crate::glyphs::Glyphs;
 use crate::theme::{Palette, Theme};
 
@@ -366,6 +366,11 @@ fn sender_line(
     Line::from(spans)
 }
 
+/// Which account a message is in, after who it went to.
+fn account_mark(acct: &Account, p: &Palette, g: &Glyphs) -> Vec<Span<'static>> {
+    vec![s("   ", Style::new()), s(g.dot, fg(account_color(p, acct.hue))), s(format!(" {}", acct.name), fg(p.dim))]
+}
+
 /// The header that stays the same height from message to message: who
 /// and when, the subject, who it went to with its labels, and one row of
 /// what else there is to know. What doesn't fit is a "+N more" away.
@@ -399,15 +404,16 @@ fn short_header(
     let subject = if m.subject.trim().is_empty() { "(no subject)" } else { &m.subject };
     doc.push(Line::from(s(fmt::fit(subject.trim(), cw_u), bold(p.accent))));
 
-    // Who it went to, the account, and its labels on the right.
+    // Who it went to, the account if the view mixes them, and its labels
+    // on the right.
     let me = acct.address.as_str();
     let names: Vec<String> =
         m.to.iter()
             .chain(&m.cc)
             .map(|a| if a.addr == me { "you".to_string() } else { a.short().to_string() })
             .collect();
-    let account = format!(" {}", acct.name);
-    let acct_w = 3 + fmt::width(g.dot) + fmt::width(&account);
+    let account = if app.mixes_accounts() { account_mark(acct, p, g) } else { Vec::new() };
+    let acct_w: usize = account.iter().map(|x| fmt::width(&x.content)).sum();
     let shortest = few(&names, 18);
     let label_room = cw_u.saturating_sub(3 + fmt::width(&shortest) + acct_w + 3);
     let mut chips: Vec<Fact> =
@@ -425,8 +431,8 @@ fn short_header(
     let recip_room = cw_u.saturating_sub(3 + acct_w + if labels_w > 0 { labels_w + 3 } else { 0 });
     let to = format!("to {}", few(&names, recip_room));
     let left_w = fmt::width(&to) + acct_w;
-    let mut row =
-        vec![s(to, fg(p.dim)), s("   ", Style::new()), s(g.dot, fg(account_color(p, acct.hue))), s(account, fg(p.dim))];
+    let mut row = vec![s(to, fg(p.dim))];
+    row.extend(account);
     let mut targets = Vec::new();
     if labels_w > 0 {
         let pad = cw_u.saturating_sub(left_w + labels_w).max(3);
@@ -530,9 +536,9 @@ fn full_header(
     if !m.cc.is_empty() {
         spans.push(s(format!("  cc {}", st.people(m.account, &m.cc)), fg(p.dim)));
     }
-    spans.push(s("   ", Style::new()));
-    spans.push(s(g.dot, fg(account_color(p, acct.hue))));
-    spans.push(s(format!(" {}", acct.name), fg(p.dim)));
+    if app.mixes_accounts() {
+        spans.extend(account_mark(acct, p, g));
+    }
     doc.push(Line::from(spans));
 
     if let Some((note, warn)) = app.outbox_note(m.id) {

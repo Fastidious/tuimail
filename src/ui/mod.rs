@@ -668,6 +668,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_account_is_named_only_where_accounts_mix() {
+        use crate::data::Role;
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        let inbox = a.store.folders.iter().position(|f| f.role == Role::Inbox).unwrap();
+        let unified = a.store.folders.iter().position(|f| f.role == Role::AllInboxes).unwrap();
+        // The reader's "to" line, in either header.
+        let named = |a: &mut App| {
+            let id = a.sel.expect("a message is open");
+            let name = a.store.accounts[a.store.messages[id].account].name.clone();
+            let mark = format!("   ● {name}");
+            [false, true].map(|full| {
+                a.full_header = full;
+                let screen = render_text(a, 140, 40);
+                assert!(screen.contains("to you"), "{screen}");
+                screen.lines().any(|l| l.contains("to you") && l.contains(&mark))
+            })
+        };
+        a.select_folder(unified);
+        let id =
+            a.msg_ids().into_iter().find(|&id| a.store.messages[id].account == a.store.folders[inbox].account.unwrap());
+        a.sel = id;
+        assert_eq!(named(&mut a), [true, true]);
+        a.select_folder(inbox);
+        a.sel = id;
+        assert_eq!(named(&mut a), [false, false]);
+        // A search looks in every account, wherever it started.
+        a.search = Some("anything".into());
+        assert_eq!(named(&mut a), [true, true]);
+    }
+
+    #[test]
     fn narrow_terminals_get_a_rail() {
         let mut a = app(0, IconSet::Unicode, Depth::True, false);
         let screen = render_text(&mut a, 90, 30);

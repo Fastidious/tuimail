@@ -1818,6 +1818,12 @@ impl App {
         }
     }
 
+    /// Whether what's listed can come from any account, so each message
+    /// has to say which one is its own.
+    pub fn mixes_accounts(&self) -> bool {
+        self.search.is_some() || self.store.folders[self.folder].role.is_unified()
+    }
+
     /// Whether the reader shows this message's HTML.
     pub fn shows_html(&self, m: &Message) -> bool {
         (m.html || self.settings.prefer_html) && m.html_body.as_deref().is_some_and(|h| !h.trim().is_empty())
