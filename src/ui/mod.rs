@@ -514,9 +514,12 @@ pub(crate) mod tests {
         let said = |a: &App| a.toast.as_ref().unwrap().0.clone();
         assert_eq!(shows(&a), [false, false, true, false]);
         // Switched on one message, every other that has both goes with it.
+        // Under the header: which one this is, and how to get the other.
         a.sel = Some(one);
+        assert!(render_text(&mut a, 120, 40).contains("TEXT · Ctrl+V for HTML"));
         a.execute(Cmd::Run(Action::ToggleHtml));
         assert_eq!(shows(&a), [true, true, true, false]);
+        assert!(render_text(&mut a, 120, 40).contains("HTML · Ctrl+V for TEXT"));
         assert_eq!(said(&a), "Showing HTML, in all mail that has it");
         assert!(matches!(a.choices(&a.unsaved)[..], [("prefer_html", Setting::Flag(true))]));
         // It's written by the very next tick, not some time later.

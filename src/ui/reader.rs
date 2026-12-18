@@ -224,8 +224,8 @@ fn notes(m: &Message, p: &Palette, app: &App) -> Notes {
     let has_html = m.html_body.as_deref().is_some_and(|h| !h.trim().is_empty());
     let switch = app.keymap.hint(crate::keys::Action::ToggleHtml);
     let html = match (app.shows_html(m), m.html, has_html) {
-        (true, false, _) => Some(format!("HTML · {switch} for the text")),
-        (false, false, true) => Some(format!("also in HTML · {switch}")),
+        (true, false, _) => Some(format!("HTML · {switch} for TEXT")),
+        (false, false, true) => Some(format!("TEXT · {switch} for HTML")),
         (false, true, false) => Some("text of an HTML message".to_string()),
         _ => None,
     }
