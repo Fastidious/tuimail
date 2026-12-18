@@ -1,0 +1,640 @@
+//! The compose window's state: fields, body, attachments, suggestions.
+
+use std::time::Instant;
+
+use chrono::Local;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::data::{Addr, Attachment, Contact, Message, Role, Store};
+use crate::editor::{LineInput, Outcome, TextArea};
+use crate::markdown;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    New,
+    Reply,
+    ReplyAll,
+    Forward,
+    Draft,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Field {
+    From,
+    To,
+    Cc,
+    Bcc,
+    Subject,
+    Attachments,
+    Body,
+}
+
+#[derive(Clone, Debug)]
+pub struct Compose {
+    pub kind: Kind,
+    pub account: usize,
+    pub to: LineInput,
+    pub cc: LineInput,
+    pub bcc: LineInput,
+    pub subject: LineInput,
+    pub body: TextArea,
+    pub field: Field,
+    pub attachments: Vec<Attachment>,
+    pub attach_sel: usize,
+    pub preview: bool,
+    pub draft_id: Option<usize>,
+    pub reply_to: Option<usize>,
+    pub thread: Option<usize>,
+    pub suggestions: Vec<Addr>,
+    pub suggest_sel: usize,
+    pub dirty: bool,
+    pub saved_at: Option<Instant>,
+    pub last_edit: Instant,
+    /// A problem found when trying to send; sending again confirms.
+    pub warning: Option<String>,
+    pub confirm: bool,
+    pub signature: String,
+    /// Kept across saves so each draft replaces the last.
+    pub message_id: String,
+    /// PGP: encrypt (and sign) to everyone; or only sign.
+    pub encrypt: bool,
+    pub sign: bool,
+    /// Send an HTML part made from the Markdown along with the text, or
+    /// the text alone.
+    pub html: bool,
+}
+
+/// Whether a message came with HTML: a reply to plain text answers in
+/// plain text.
+pub fn has_html(m: &Message) -> bool {
+    m.html || m.html_body.as_deref().is_some_and(|h| !h.trim().is_empty())
+}
+
+fn sig_block(sig: &str) -> String {
+    if sig.trim().is_empty() { String::new() } else { format!("\n\n-- \n{sig}") }
+}
+
+fn quote(text: &str) -> String {
+    text.lines().map(|l| if l.is_empty() { ">".into() } else { format!("> {l}") }).collect::<Vec<_>>().join("\n")
+}
+
+fn prefixed(prefix: &str, subject: &str) -> String {
+    let lower = subject.to_lowercase();
+    let p = prefix.to_lowercase();
+    if lower.starts_with(&p) || (p == "fwd:" && lower.starts_with("fw:")) {
+        subject.to_string()
+    } else {
+        format!("{prefix} {subject}")
+    }
+}
+
+fn list(addrs: &[Addr]) -> String {
+    let mut s = addrs.iter().map(Addr::full).collect::<Vec<_>>().join(", ");
+    if !s.is_empty() {
+        s.push_str(", ");
+    }
+    s
+}
+
+impl Compose {
+    fn blank(account: usize, kind: Kind, signature: &str) -> Self {
+        Compose {
+            kind,
+            account,
+            to: LineInput::default(),
+            cc: LineInput::default(),
+            bcc: LineInput::default(),
+            subject: LineInput::default(),
+            body: TextArea::new(&sig_block(signature)),
+            field: Field::To,
+            attachments: Vec::new(),
+            attach_sel: 0,
+            preview: false,
+            draft_id: None,
+            reply_to: None,
+            thread: None,
+            suggestions: Vec::new(),
+            suggest_sel: 0,
+            dirty: false,
+            saved_at: None,
+            last_edit: Instant::now(),
+            warning: None,
+            confirm: false,
+            signature: signature.to_string(),
+            message_id: String::new(),
+            encrypt: false,
+            sign: false,
+            html: true,
+        }
+    }
+
+    pub fn new(account: usize, signature: &str) -> Self {
+        Compose::blank(account, Kind::New, signature)
+    }
+
+    pub fn reply(st: &Store, id: usize, all: bool, signature: &str, top: bool) -> Self {
+        let m = &st.messages[id];
+        let me = st.accounts[m.account].address.as_str();
+        let mut c = Compose::blank(m.account, if all { Kind::ReplyAll } else { Kind::Reply }, signature);
+        let not_me = |a: &&Addr| a.addr != me;
+        let mut to: Vec<Addr> = if m.from.addr == me { m.to.clone() } else { vec![m.from.clone()] };
+        let mut cc = Vec::new();
+        if all {
+            to.extend(m.to.iter().filter(not_me).filter(|a| a.addr != m.from.addr).cloned());
+            cc.extend(m.cc.iter().filter(not_me).cloned());
+        }
+        c.to.set(&list(&to));
+        c.cc.set(&list(&cc));
+        c.subject.set(&prefixed("Re:", &m.subject));
+        let attribution = format!(
+            "On {}, {} wrote:",
+            m.date.format("%a %-d %b %Y at %H:%M"),
+            if m.is_mine() { "you" } else { m.from.short() }
+        );
+        let quoted = format!("{attribution}\n{}", quote(markdown::split_signature(&m.body).0.trim_end()));
+        let sig = sig_block(signature);
+        if top {
+            c.body = TextArea::new(&format!("{sig}\n\n{quoted}"));
+        } else {
+            let text = format!("{quoted}\n\n{sig}");
+            let row = quoted.lines().count() + 1;
+            c.body = TextArea::new(&text);
+            c.body.set_cursor(row, 0);
+        }
+        c.field = Field::Body;
+        c.reply_to = Some(id);
+        c.thread = Some(m.thread);
+        c
+    }
+
+    pub fn forward(st: &Store, id: usize, signature: &str) -> Self {
+        let m = &st.messages[id];
+        let mut c = Compose::blank(m.account, Kind::Forward, signature);
+        c.subject.set(&prefixed("Fwd:", &m.subject));
+        let header = format!(
+            "---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\nTo: {}\n\n{}",
+            m.from.full(),
+            m.date.format("%a %-d %b %Y at %H:%M"),
+            m.subject,
+            m.to.iter().map(Addr::full).collect::<Vec<_>>().join(", "),
+            m.body
+        );
+        c.body = TextArea::new(&format!("{}\n\n{header}", sig_block(signature)));
+        c.attachments = m.attachments.clone();
+        c.field = Field::To;
+        c
+    }
+
+    pub fn from_draft(st: &Store, id: usize) -> Self {
+        let m = &st.messages[id];
+        let mut c = Compose::blank(m.account, Kind::Draft, "");
+        c.to.set(&list(&m.to));
+        c.cc.set(&list(&m.cc));
+        c.bcc.set(&list(&m.bcc));
+        c.subject.set(&m.subject);
+        c.body = TextArea::new(&m.body);
+        c.attachments = m.attachments.clone();
+        c.draft_id = Some(id);
+        c.message_id = m.message_id.clone();
+        c.thread = Some(m.thread);
+        c.reply_to = m.parent;
+        c.signature = markdown::split_signature(&m.body).1.unwrap_or_default().trim_end().to_string();
+        c.field = if m.to.is_empty() { Field::To } else { Field::Body };
+        c.saved_at = Some(Instant::now());
+        // As it was saved: with an HTML part, or without.
+        c.html = has_html(m);
+        c
+    }
+
+    pub fn title(&self) -> &'static str {
+        match self.kind {
+            Kind::New => "New message",
+            Kind::Reply => "Reply",
+            Kind::ReplyAll => "Reply all",
+            Kind::Forward => "Forward",
+            Kind::Draft => "Draft",
+        }
+    }
+
+    pub fn fields(&self) -> Vec<Field> {
+        let mut f = vec![Field::From, Field::To, Field::Cc, Field::Bcc, Field::Subject];
+        if !self.attachments.is_empty() {
+            f.push(Field::Attachments);
+        }
+        f.push(Field::Body);
+        f
+    }
+
+    pub fn move_field(&mut self, dir: isize) {
+        let f = self.fields();
+        let i = f.iter().position(|x| *x == self.field).unwrap_or(0) as isize;
+        self.field = f[(i + dir).clamp(0, f.len() as isize - 1) as usize];
+        self.suggestions.clear();
+    }
+
+    /// Tab: like an arrow, but empty Cc and Bcc are skipped (↓ or a click
+    /// still reaches them).
+    pub fn tab(&mut self, dir: isize) {
+        let f = self.fields();
+        let mut i = f.iter().position(|x| *x == self.field).unwrap_or(0) as isize;
+        loop {
+            let next = i + dir;
+            if next < 0 || next >= f.len() as isize {
+                break;
+            }
+            i = next;
+            let skip = match f[i as usize] {
+                Field::Cc => self.cc.is_empty(),
+                Field::Bcc => self.bcc.is_empty(),
+                _ => false,
+            };
+            if !skip {
+                break;
+            }
+        }
+        self.field = f[i as usize];
+        self.suggestions.clear();
+    }
+
+    pub fn input(&mut self) -> Option<&mut LineInput> {
+        match self.field {
+            Field::To => Some(&mut self.to),
+            Field::Cc => Some(&mut self.cc),
+            Field::Bcc => Some(&mut self.bcc),
+            Field::Subject => Some(&mut self.subject),
+            _ => None,
+        }
+    }
+
+    fn is_recipient_field(&self) -> bool {
+        matches!(self.field, Field::To | Field::Cc | Field::Bcc)
+    }
+
+    fn touched(&mut self) {
+        self.dirty = true;
+        self.last_edit = Instant::now();
+        self.warning = None;
+        self.confirm = false;
+    }
+
+    /// Parse a recipient field into addresses, collecting entries that
+    /// don't look like addresses.
+    fn parse_field(text: &str, bad: &mut Vec<String>) -> Vec<Addr> {
+        text.split(',')
+            .filter_map(Addr::parse)
+            .inspect(|a| {
+                if !a.looks_valid() {
+                    bad.push(a.full());
+                }
+            })
+            .collect()
+    }
+
+    pub fn recipients(&self) -> (Vec<Addr>, Vec<Addr>, Vec<Addr>, Vec<String>) {
+        let mut bad = Vec::new();
+        let to = Compose::parse_field(&self.to.text(), &mut bad);
+        let cc = Compose::parse_field(&self.cc.text(), &mut bad);
+        let bcc = Compose::parse_field(&self.bcc.text(), &mut bad);
+        (to, cc, bcc, bad)
+    }
+
+    /// Nothing typed that would be worth keeping as a draft.
+    pub fn is_blank(&self) -> bool {
+        let body = self.body.text();
+        let main = markdown::split_signature(&body).0;
+        self.to.is_empty()
+            && self.cc.is_empty()
+            && self.bcc.is_empty()
+            && self.subject.is_empty()
+            && main.trim().is_empty()
+            && self.attachments.is_empty()
+    }
+
+    pub fn to_message(&self, st: &Store, id: usize, folder: Role) -> Message {
+        let (to, cc, bcc, _) = self.recipients();
+        let body = self.body.text();
+        let acct = &st.accounts[self.account];
+        let mut m = Message::blank(id, self.account, folder, Local::now());
+        m.thread = self.thread.unwrap_or_else(|| st.next_thread());
+        m.parent = self.reply_to;
+        m.from = Addr::new(&acct.from_name, &acct.address);
+        m.mine = true;
+        m.to = to;
+        m.cc = cc;
+        m.bcc = bcc;
+        m.subject = self.subject.text();
+        m.message_id = self.message_id.clone();
+        m.html_body =
+            (self.html && matches!(folder, Role::Sent | Role::Outbox | Role::Drafts)).then(|| markdown::to_html(&body));
+        if let Some(parent) = self.reply_to.and_then(|p| st.messages.get(p)) {
+            m.in_reply_to = parent.message_id.clone();
+            m.references = parent.references.clone();
+            if !parent.message_id.is_empty() {
+                m.references.push(parent.message_id.clone());
+            }
+        }
+        m.body = body;
+        m.attachments = self.attachments.clone();
+        m
+    }
+
+    /// Switch the sending account, swapping its signature in.
+    pub fn set_account(&mut self, account: usize, signature: &str) {
+        if account == self.account {
+            return;
+        }
+        let text = self.body.text();
+        let old = sig_block(&self.signature);
+        let new = sig_block(signature);
+        if !old.is_empty() && text.contains(&old) {
+            self.body = TextArea::new(&text.replacen(&old, &new, 1));
+        } else if old.is_empty() && !new.is_empty() && !text.contains("\n-- \n") {
+            self.body = TextArea::new(&format!("{text}{new}"));
+        }
+        self.account = account;
+        self.signature = signature.to_string();
+        self.touched();
+    }
+
+    /// Refresh address suggestions for the token being typed.
+    pub fn suggest(&mut self, contacts: &[Contact]) {
+        self.suggestions.clear();
+        self.suggest_sel = 0;
+        if !self.is_recipient_field() {
+            return;
+        }
+        let Some(input) = self.input() else { return };
+        let text = input.text();
+        let token = text.rsplit(',').next().unwrap_or("").trim().to_lowercase();
+        if token.is_empty() {
+            return;
+        }
+        let already: Vec<String> = text.split(',').filter_map(Addr::parse).map(|a| a.addr.to_lowercase()).collect();
+        let mut hits: Vec<(i64, &Contact)> = contacts
+            .iter()
+            .filter(|c| !already.contains(&c.addr.addr.to_lowercase()) || c.addr.addr.to_lowercase() == token)
+            .filter_map(|c| {
+                let name = c.addr.name.to_lowercase();
+                let addr = c.addr.addr.to_lowercase();
+                let rank = if name.starts_with(&token) || addr.starts_with(&token) {
+                    3
+                } else if name.split_whitespace().any(|w| w.starts_with(&token)) {
+                    2
+                } else if name.contains(&token) || addr.contains(&token) {
+                    1
+                } else {
+                    return None;
+                };
+                Some((rank * 1_000_000 + c.count as i64 * 1000 + c.last.timestamp() / 100_000, c))
+            })
+            .collect();
+        hits.sort_by_key(|h| std::cmp::Reverse(h.0));
+        self.suggestions = hits.into_iter().take(5).map(|(_, c)| c.addr.clone()).collect();
+    }
+
+    pub fn accept_suggestion(&mut self) -> bool {
+        let Some(choice) = self.suggestions.get(self.suggest_sel).cloned() else {
+            return false;
+        };
+        let Some(input) = self.input() else { return false };
+        let text = input.text();
+        let head = match text.rfind(',') {
+            Some(i) => format!("{}, ", text[..i].trim_end()),
+            None => String::new(),
+        };
+        input.set(&format!("{head}{}, ", choice.full()));
+        self.suggestions.clear();
+        self.touched();
+        true
+    }
+
+    /// Keys that edit the compose window. Returns true when handled.
+    pub fn handle(&mut self, k: &KeyEvent, contacts: &[Contact]) -> bool {
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        // Suggestions take the arrows and Enter while they're showing.
+        if !self.suggestions.is_empty() {
+            match k.code {
+                KeyCode::Down => {
+                    self.suggest_sel = (self.suggest_sel + 1) % self.suggestions.len();
+                    return true;
+                }
+                KeyCode::Up => {
+                    self.suggest_sel = (self.suggest_sel + self.suggestions.len() - 1) % self.suggestions.len();
+                    return true;
+                }
+                KeyCode::Enter | KeyCode::Tab if !shift => return self.accept_suggestion(),
+                _ => {}
+            }
+        }
+        match k.code {
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.tab(if shift || k.code == KeyCode::BackTab { -1 } else { 1 });
+                return true;
+            }
+            _ => {}
+        }
+        if self.preview && !matches!(k.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown) {
+            if self.field == Field::Body && !ctrl {
+                self.preview = false; // typing goes back to editing
+            } else if self.field == Field::Body {
+                return true;
+            }
+        }
+        match self.field {
+            Field::From => match k.code {
+                KeyCode::Up => {
+                    self.move_field(-1);
+                    true
+                }
+                KeyCode::Down | KeyCode::Enter => {
+                    self.move_field(1);
+                    true
+                }
+                _ => false, // Left/Right change the account (handled by the app)
+            },
+            Field::Attachments => match k.code {
+                KeyCode::Left => {
+                    self.attach_sel = self.attach_sel.saturating_sub(1);
+                    true
+                }
+                KeyCode::Right => {
+                    self.attach_sel = (self.attach_sel + 1).min(self.attachments.len().saturating_sub(1));
+                    true
+                }
+                KeyCode::Backspace | KeyCode::Delete => {
+                    if self.attach_sel < self.attachments.len() {
+                        self.attachments.remove(self.attach_sel);
+                        self.attach_sel = self.attach_sel.min(self.attachments.len().saturating_sub(1));
+                        self.touched();
+                        if self.attachments.is_empty() {
+                            self.field = Field::Body;
+                        }
+                    }
+                    true
+                }
+                KeyCode::Up => {
+                    self.move_field(-1);
+                    true
+                }
+                KeyCode::Down | KeyCode::Enter => {
+                    self.move_field(1);
+                    true
+                }
+                _ => false,
+            },
+            Field::Body => {
+                if self.preview {
+                    let d = match k.code {
+                        KeyCode::Up => -1,
+                        KeyCode::Down => 1,
+                        KeyCode::PageUp => -(self.body.height as isize),
+                        _ => self.body.height as isize,
+                    };
+                    self.body.scroll = (self.body.scroll as isize + d).max(0) as usize;
+                    return true;
+                }
+                if k.code == KeyCode::Up && self.body.cursor_vrow() == 0 {
+                    self.move_field(-1);
+                    return true;
+                }
+                match self.body.handle(k) {
+                    Outcome::Edited => {
+                        self.touched();
+                        true
+                    }
+                    Outcome::Moved => true,
+                    Outcome::Ignored => false,
+                }
+            }
+            _ => {
+                match k.code {
+                    KeyCode::Up => {
+                        self.move_field(-1);
+                        return true;
+                    }
+                    KeyCode::Down | KeyCode::Enter => {
+                        self.move_field(1);
+                        return true;
+                    }
+                    _ => {}
+                }
+                let Some(input) = self.input() else { return false };
+                match input.handle(k) {
+                    Outcome::Edited => {
+                        self.touched();
+                        self.suggest(contacts);
+                        true
+                    }
+                    Outcome::Moved => true,
+                    Outcome::Ignored => false,
+                }
+            }
+        }
+    }
+
+    pub fn paste(&mut self, text: &str, contacts: &[Contact]) {
+        match self.field {
+            Field::Body => {
+                self.preview = false;
+                self.body.insert_str(text);
+            }
+            _ => {
+                if let Some(i) = self.input() {
+                    i.insert_str(&text.replace('\n', " "));
+                }
+                self.suggest(contacts);
+            }
+        }
+        self.touched();
+    }
+
+    /// Problems that should stop or question a send. `Err` blocks it,
+    /// `Ok(Some)` asks to confirm.
+    pub fn check(&self) -> Result<Option<String>, String> {
+        let (to, cc, bcc, bad) = self.recipients();
+        if let Some(b) = bad.first() {
+            return Err(format!("“{b}” doesn't look like an email address"));
+        }
+        if to.is_empty() && cc.is_empty() && bcc.is_empty() {
+            return Err("Add at least one recipient".into());
+        }
+        if self.subject.text().trim().is_empty() {
+            return Ok(Some("No subject. Send again to send it anyway.".into()));
+        }
+        let body = self.body.text();
+        let own = markdown::split_signature(&body).0.lines().filter(|l| !l.starts_with('>')).collect::<String>();
+        let mentions = ["attach", "enclosed"].iter().any(|w| own.to_lowercase().contains(w));
+        if mentions && self.attachments.is_empty() {
+            return Ok(Some("You mention an attachment but nothing is attached. Send again to send anyway.".into()));
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reply_all_leaves_you_out() {
+        let st = Store::demo();
+        let id = st.messages.iter().position(|m| m.subject == "Q1 plan — draft v3").unwrap();
+        let c = Compose::reply(&st, id, true, "", true);
+        let to = c.to.text();
+        assert!(to.contains("priya@harbourworks.example"));
+        assert!(to.contains("jonas@harbourworks.example"));
+        assert!(!to.contains("you@"));
+        assert_eq!(c.subject.text(), "Re: Q1 plan — draft v3");
+        assert!(c.body.text().contains("> Attached is v3"));
+    }
+
+    #[test]
+    fn suggestions_and_accept() {
+        let st = Store::demo();
+        let contacts = st.contacts();
+        let mut c = Compose::new(0, "");
+        c.field = Field::To;
+        for ch in "pri".chars() {
+            c.handle(&KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()), &contacts);
+        }
+        assert_eq!(c.suggestions.first().map(|a| a.addr.as_str()), Some("priya@harbourworks.example"));
+        c.handle(&KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &contacts);
+        assert_eq!(c.to.text(), "Priya Raman <priya@harbourworks.example>, ");
+    }
+
+    #[test]
+    fn tab_skips_empty_copies() {
+        let mut c = Compose::new(0, "");
+        c.field = Field::To;
+        c.tab(1);
+        assert_eq!(c.field, Field::Subject);
+        c.move_field(-1);
+        assert_eq!(c.field, Field::Bcc, "arrows still reach Bcc");
+        c.cc.set("a@b.example");
+        c.field = Field::To;
+        c.tab(1);
+        assert_eq!(c.field, Field::Cc);
+    }
+
+    #[test]
+    fn checks_before_sending() {
+        let mut c = Compose::new(0, "");
+        assert!(c.check().is_err());
+        c.to.set("ada@lindqvist.example");
+        assert!(matches!(c.check(), Ok(Some(_))), "empty subject asks first");
+        c.subject.set("Hi");
+        c.body = TextArea::new("I've attached the photos");
+        assert!(matches!(c.check(), Ok(Some(_))), "forgotten attachment");
+        c.body = TextArea::new("See you Saturday");
+        assert_eq!(c.check(), Ok(None));
+    }
+
+    #[test]
+    fn signature_follows_account() {
+        let mut c = Compose::new(2, "Harbourworks · Operations");
+        c.set_account(3, "Studio — type & identity");
+        assert!(c.body.text().contains("Studio — type & identity"));
+        assert!(!c.body.text().contains("Harbourworks"));
+    }
+}

@@ -1,0 +1,623 @@
+//! Drawing. One layout (Lantern's): folders, the timeline list, the reader
+//! and a status line, with windows (compose, palette, pickers) over them.
+
+mod chrome;
+mod compose;
+pub mod fmt;
+mod list;
+mod overlay;
+mod paint;
+pub(crate) mod reader;
+mod rich;
+mod sidebar;
+
+use ratatui::{
+    Frame,
+    buffer::Buffer,
+    layout::{Position, Rect},
+    style::{Color, Modifier, Style},
+};
+
+use crate::app::{App, Divider, Hits};
+use crate::color;
+use crate::glyphs::{Glyphs, glyphs};
+use crate::theme::Palette;
+
+/// Width of the folders rail on narrow terminals.
+pub const RAIL_W: u16 = 5;
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    if let Some(pos) = render(f.buffer_mut(), area, app) {
+        f.set_cursor_position(pos);
+    }
+    unbend(f.buffer_mut());
+}
+
+/// Characters a sender could use to make text read other than it is (a
+/// right-to-left override turns "fdp.exe" around) never reach the terminal.
+fn unbend(buf: &mut Buffer) {
+    let bends = |c: char| {
+        // Joiners (U+200C, U+200D) stay: emoji like 👩‍👩‍👧 are made of them.
+        matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{061c}')
+    };
+    for cell in buf.content.iter_mut() {
+        let sym = cell.symbol();
+        if sym.chars().any(bends) {
+            let kept: String = sym.chars().filter(|&c| !bends(c)).collect();
+            cell.set_symbol(if kept.is_empty() { " " } else { &kept });
+        }
+    }
+}
+
+/// Paint one frame; returns where the text cursor should be, if anywhere.
+pub fn render(buf: &mut Buffer, area: Rect, app: &mut App) -> Option<Position> {
+    let theme = app.theme();
+    let p = &theme.p;
+    let g = glyphs(app.icons, true);
+    paint::fill(buf, area, p.bg);
+    app.hits = Hits::default();
+
+    if area.width < 40 || area.height < 10 {
+        paint::put(buf, area, area.x + 1, area.y, "tuimail needs a larger window", fg(p.dim));
+        color::adapt(buf, app.depth);
+        return None;
+    }
+
+    let body = Rect::new(area.x, area.y, area.width, area.height - 1);
+    let status = Rect::new(area.x, area.bottom() - 1, area.width, 1);
+    let side_w = if !app.sidebar_visible || area.width < 64 {
+        0
+    } else if area.width < 100 {
+        RAIL_W
+    } else {
+        app.sidebar_w.clamp(18, 44).min(area.width / 3)
+    };
+    app.rail = side_w == RAIL_W;
+    let side = Rect::new(body.x, body.y, side_w, body.height);
+    let rx = body.x + side_w;
+    let rw = body.width - side_w;
+    let (min_l, max_l) = (5u16, body.height.saturating_sub(6));
+    let list_h = if max_l <= min_l {
+        body.height / 2
+    } else {
+        ((body.height as u32 * app.list_pct as u32 / 100) as u16).clamp(min_l, max_l)
+    };
+    let list = Rect::new(rx, body.y, rw, list_h);
+    let reader = Rect::new(rx, body.y + list_h, rw, body.height - list_h);
+    app.hits.sidebar_area = side;
+    app.hits.list_area = list;
+    app.hits.reader_area = reader;
+    app.hits.body_top = body.y;
+    app.hits.side_handle = (side_w > RAIL_W).then(|| side.right() - 1);
+    app.hits.list_handle = Some(reader.y);
+
+    if side_w > 0 {
+        let (hits, off) =
+            if app.rail { (sidebar::rail(buf, side, app, p, &g), 0) } else { sidebar::render(buf, side, app, p, &g) };
+        app.hits.sidebar = hits;
+        app.sidebar_offset = off;
+    }
+    let out = list::render(buf, list, app, p, &g);
+    app.hits.list = out.hits;
+    app.list_offset = out.offset;
+    app.list_page = out.page;
+
+    let out = reader::render(buf, reader, app, theme, &g);
+    app.hits.reader = out.hits;
+    app.reader_max = out.max;
+    app.reader_page = out.page;
+    app.reader_scroll = app.reader_scroll.min(out.max);
+
+    match app.drag {
+        Some(Divider::Sidebar) => paint::vline(buf, side, side.right() - 1, side.y, side.height, g.vrule, fg(p.accent)),
+        Some(Divider::List) => paint::hline(buf, reader, reader.x, reader.y, reader.width, g.rule, fg(p.accent)),
+        None => {}
+    }
+
+    chrome::status(buf, status, app, theme, &g);
+
+    let mut cursor = None;
+    if app.compose.is_some() {
+        scrim(buf, body, p);
+        cursor = compose::render(buf, body, app, p, &g);
+    }
+    if app.overlay.is_some() {
+        if app.compose.is_none() {
+            scrim(buf, body, p);
+        }
+        cursor = overlay::render(buf, body, app, p, &g);
+    }
+    color::adapt(buf, app.depth);
+    cursor
+}
+
+/// Push everything already drawn into the background behind a window.
+fn scrim(buf: &mut Buffer, r: Rect, p: &Palette) {
+    let r = r.intersection(buf.area);
+    let shade = paint::lerp(p.bg, Color::Rgb(0, 0, 0), if is_light(p) { 0.06 } else { 0.35 });
+    for y in r.top()..r.bottom() {
+        for x in r.left()..r.right() {
+            if let Some(c) = buf.cell_mut((x, y)) {
+                c.fg = paint::lerp(c.fg, shade, 0.62);
+                c.bg = paint::lerp(c.bg, shade, 0.55);
+                c.modifier.remove(Modifier::BOLD);
+            }
+        }
+    }
+}
+
+// ── shared style helpers ─────────────────────────────────────────────────
+
+pub(crate) fn fg(c: Color) -> Style {
+    Style::new().fg(c)
+}
+
+pub(crate) fn bold(c: Color) -> Style {
+    fg(c).add_modifier(Modifier::BOLD)
+}
+
+pub(crate) fn italic(c: Color) -> Style {
+    fg(c).add_modifier(Modifier::ITALIC)
+}
+
+/// A palette with no hue at all.
+pub(crate) fn is_mono(p: &Palette) -> bool {
+    matches!(p.accent, Color::Rgb(r, g, b) if r == g && g == b)
+}
+
+pub(crate) fn is_light(p: &Palette) -> bool {
+    matches!(p.bg, Color::Rgb(r, g, b) if (r as u32 * 3 + g as u32 * 6 + b as u32) / 10 > 128)
+}
+
+/// A hue at a saturation, from a lightness, stepped darker or lighter until
+/// it stands `min` apart from `against`: yellows are brighter than blues at
+/// the same lightness, and both must read.
+fn readable(hue: f32, sat: f32, mut light: f32, step: f32, against: Color, min: f64) -> Color {
+    for _ in 0..80 {
+        let c = paint::hsl(hue, sat, light);
+        if crate::color::contrast(c, against).is_none_or(|r| r >= min) {
+            return c;
+        }
+        light = (light + step).clamp(0.0, 1.0);
+    }
+    paint::hsl(hue, sat, light)
+}
+
+/// The colour that identifies an account (dots, small labels).
+pub(crate) fn account_color(p: &Palette, hue: f32) -> Color {
+    if is_mono(p) {
+        p.dim
+    } else if is_light(p) {
+        readable(hue, 0.28, 0.48, -0.01, p.sidebar, 3.0)
+    } else {
+        readable(hue, 0.55, 0.66, 0.01, p.sidebar, 3.0)
+    }
+}
+
+/// Background of a sender's initials pill, its initials readable on it.
+pub(crate) fn avatar_color(p: &Palette, hue: f32) -> Color {
+    if is_mono(p) {
+        p.dim
+    } else if is_light(p) {
+        readable(hue, 0.30, 0.55, -0.01, p.on_avatar, 4.5)
+    } else {
+        readable(hue, 0.32, 0.64, 0.01, p.on_avatar, 4.5)
+    }
+}
+
+/// A sender's initials pill; your own messages get a quiet one.
+pub(crate) fn pill_style(p: &Palette, mine: bool, key: &str) -> Style {
+    if mine { Style::new().bg(p.sel_idle).fg(p.dim) } else { bold(p.on_avatar).bg(avatar_color(p, fmt::hue_of(key))) }
+}
+
+/// A slightly lifted surface for windows.
+pub(crate) fn surface(p: &Palette) -> Color {
+    paint::lerp(p.reader, p.strong, if is_light(p) { 0.0 } else { 0.025 })
+}
+
+/// Paint a selected row: a glow from the left edge when focused, a quiet
+/// band when not.
+pub(crate) fn paint_sel(buf: &mut Buffer, r: Rect, p: &Palette, g: &Glyphs, focused: bool, base: Color) {
+    if focused {
+        paint::fill(buf, r, base);
+        paint::glow(buf, r, p.sel_bg, base);
+        paint::vline(buf, r, r.x, r.y, r.height, g.bar, fg(p.accent));
+    } else {
+        paint::fill(buf, r, p.sel_idle);
+    }
+}
+
+/// A rounded frame with a title set into the top edge, and a soft shadow.
+pub(crate) fn frame(buf: &mut Buffer, r: Rect, p: &Palette, g: &Glyphs, title: &str, bg: Color) {
+    paint::fill(buf, r, bg);
+    let shadow = paint::lerp(p.bg, Color::Rgb(0, 0, 0), if is_light(p) { 0.18 } else { 0.5 });
+    let below = Rect::new(r.x, r.bottom(), r.width + 1, 1);
+    let right = Rect::new(r.right(), r.y + 1, 1, r.height);
+    for s in [below, right] {
+        let s = s.intersection(buf.area);
+        for y in s.top()..s.bottom() {
+            for x in s.left()..s.right() {
+                if let Some(c) = buf.cell_mut((x, y)) {
+                    c.bg = shadow;
+                    c.fg = paint::lerp(c.fg, shadow, 0.6);
+                }
+            }
+        }
+    }
+    let border = fg(if is_mono(p) { p.dim } else { paint::lerp(p.rule, p.dim, 0.35) });
+    let [tl, tr, bl, br] = g.corners;
+    paint::put(buf, r, r.x, r.y, tl, border);
+    paint::put(buf, r, r.right() - 1, r.y, tr, border);
+    paint::put(buf, r, r.x, r.bottom() - 1, bl, border);
+    paint::put(buf, r, r.right() - 1, r.bottom() - 1, br, border);
+    paint::hline(buf, r, r.x + 1, r.y, r.width.saturating_sub(2), g.rule, border);
+    paint::hline(buf, r, r.x + 1, r.bottom() - 1, r.width.saturating_sub(2), g.rule, border);
+    paint::vline(buf, r, r.x, r.y + 1, r.height.saturating_sub(2), g.vrule, border);
+    paint::vline(buf, r, r.right() - 1, r.y + 1, r.height.saturating_sub(2), g.vrule, border);
+    if !title.is_empty() {
+        paint::put(buf, r, r.x + 2, r.y, &format!(" {title} "), bold(p.strong));
+    }
+}
+
+/// Draw text cut to `max` columns, lighting up the characters at `hits`
+/// (fuzzy matches).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn put_hits(
+    buf: &mut Buffer,
+    clip: Rect,
+    x: u16,
+    y: u16,
+    text: &str,
+    max: u16,
+    hits: &[usize],
+    base: Style,
+    hit: Style,
+) -> u16 {
+    let fitted = fmt::fit(text, max as usize);
+    let mut cx = x;
+    let mut tmp = [0u8; 4];
+    for (i, ch) in fitted.chars().enumerate() {
+        let style = if hits.contains(&i) { hit } else { base };
+        cx = paint::put(buf, clip, cx, y, ch.encode_utf8(&mut tmp), style);
+    }
+    cx
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::app::{Focus, Options, Settings};
+    use crate::color::Depth;
+    use crate::glyphs::IconSet;
+    use crate::keys::{Action, Keymap};
+    use crate::theme::THEMES;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn app(theme: usize, icons: IconSet, depth: Depth, threaded: bool) -> App {
+        let settings = Settings::default();
+        App::new(Options { theme, icons, depth: Some(depth), threaded }, Keymap::defaults(), settings)
+    }
+
+    pub(crate) fn render_text(app: &mut App, w: u16, h: u16) -> String {
+        let mut t = Terminal::new(TestBackend::new(w, h)).expect("in-memory terminal");
+        t.draw(|f| draw(f, app)).expect("in-memory draw");
+        let buf = t.backend().buffer().clone();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn long_quotes_fold_until_asked() {
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        let id = a.sel.unwrap();
+        let quoted: Vec<String> = (1..=12).map(|i| format!("> quoted line {i}")).collect();
+        a.store.messages[id].body =
+            format!("Yes, Thursday.\n\nOn Wed, Ada wrote:\n{}\n>\n> last of it\n\nSee you", quoted.join("\n"));
+        a.store.messages[id].html = false;
+        a.store.messages[id].html_body = None;
+        let text = render_text(&mut a, 130, 50);
+        assert!(text.contains("quoted line 1") && text.contains("quoted line 2"));
+        assert!(!text.contains("quoted line 3"), "folded");
+        assert!(text.contains("▸ 12 more quoted lines · Enter shows them"), "{text}");
+        assert!(text.contains("See you"), "what follows the quote stays");
+        // Enter in the message shows them.
+        a.focus = Focus::Reader;
+        a.on_key(ratatui::crossterm::event::KeyEvent::new(
+            ratatui::crossterm::event::KeyCode::Enter,
+            ratatui::crossterm::event::KeyModifiers::empty(),
+        ));
+        let text = render_text(&mut a, 130, 50);
+        assert!(text.contains("quoted line 12") && text.contains("last of it"));
+        assert!(!text.contains("more quoted lines"));
+        // Short quotes never fold.
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        let id = a.sel.unwrap();
+        a.store.messages[id].body = "> one\n> two\n> three\n\nfine".into();
+        a.store.messages[id].html_body = None;
+        let text = render_text(&mut a, 130, 50);
+        assert!(text.contains("three") && !text.contains("more quoted"));
+    }
+
+    #[test]
+    fn mail_goes_as_plain_text_or_with_html_as_chosen() {
+        use crate::app::Cmd;
+        use crate::compose::has_html;
+        use crate::data::Role;
+        use crate::keys::Action;
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        let find = |a: &App, subject: &str| a.store.messages.iter().position(|m| m.subject == subject).unwrap();
+        let plain = find(&a, "Saturday at the allotment?");
+        let rich = find(&a, "No. 48 — On keeping a commonplace book");
+        assert!(!has_html(&a.store.messages[plain]) && has_html(&a.store.messages[rich]));
+        let html_of = |a: &App, folder: Role| {
+            let c = a.compose.as_deref().unwrap();
+            c.to_message(&a.store, a.store.messages.len(), folder).html_body.is_some()
+        };
+
+        // New mail: with HTML, until Ctrl+T says plain text only.
+        a.execute(Cmd::Run(Action::New));
+        assert!(a.compose.as_ref().unwrap().html && html_of(&a, Role::Sent));
+        a.execute(Cmd::Run(Action::PlainText));
+        assert!(!a.compose.as_ref().unwrap().html);
+        assert!(!html_of(&a, Role::Sent) && !html_of(&a, Role::Drafts) && !html_of(&a, Role::Outbox));
+        // Nothing to preview when it goes as it is.
+        a.execute(Cmd::Run(Action::Preview));
+        assert!(!a.compose.as_ref().unwrap().preview);
+        a.compose = None;
+
+        // Replies answer in kind.
+        a.sel = Some(plain);
+        a.execute(Cmd::Run(Action::Reply));
+        assert!(!a.compose.as_ref().unwrap().html, "plain text to plain text");
+        a.compose = None;
+        a.sel = Some(rich);
+        a.execute(Cmd::Run(Action::Reply));
+        assert!(a.compose.as_ref().unwrap().html, "HTML mail gets both");
+        a.compose = None;
+
+        // A draft reopens as it was saved.
+        let mut c = crate::compose::Compose::new(0, "");
+        c.to.set("ada@lindqvist.example");
+        c.html = false;
+        let id = a.store.messages.len();
+        let draft = c.to_message(&a.store, id, Role::Drafts);
+        a.store.messages.push(draft);
+        assert!(!crate::compose::Compose::from_draft(&a.store, id).html);
+        c.html = true;
+        a.store.messages[id] = c.to_message(&a.store, id, Role::Drafts);
+        assert!(crate::compose::Compose::from_draft(&a.store, id).html);
+
+        // Plain text only by default: then even HTML mail is answered in plain text.
+        a.execute(Cmd::Run(Action::HtmlDefault));
+        assert!(!a.settings.send_html && a.unsaved.contains("send_html"));
+        a.execute(Cmd::Run(Action::New));
+        assert!(!a.compose.as_ref().unwrap().html);
+        a.compose = None;
+        a.sel = Some(rich);
+        a.execute(Cmd::Run(Action::Reply));
+        assert!(!a.compose.as_ref().unwrap().html);
+
+        // What goes out: one text part, or text and HTML side by side.
+        let (from, to) =
+            (crate::data::Addr::new("Me", "me@example.org"), [crate::data::Addr::new("Bo", "bo@example.net")]);
+        let raw = |html: Option<&str>| {
+            String::from_utf8(crate::mime::build(&crate::mime::Outgoing {
+                from: &from,
+                to: &to,
+                cc: &[],
+                bcc: &[],
+                subject: "Plans",
+                body: "**Thursday**",
+                html,
+                message_id: "<p@example.org>",
+                in_reply_to: "",
+                references: &[],
+                date: chrono::Local::now(),
+                attachments: Vec::new(),
+            }))
+            .unwrap()
+        };
+        let only = raw(None);
+        assert!(only.contains("text/plain") && !only.contains("text/html") && !only.contains("multipart"));
+        let both = raw(Some("<p><strong>Thursday</strong></p>"));
+        assert!(both.contains("multipart/alternative") && both.contains("text/html"));
+    }
+
+    #[test]
+    fn what_you_pick_is_kept_for_next_time() {
+        use crate::app::{Cmd, Divider};
+        use crate::config::Setting;
+        use crate::keys::Action;
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        assert!(a.unsaved.is_empty(), "nothing chosen yet, nothing to write");
+        for act in
+            [Action::NextTheme, Action::NextIcons, Action::ToggleThreads, Action::FullHeader, Action::ToggleSidebar]
+        {
+            a.execute(Cmd::Run(act));
+        }
+        a.drag = Some(Divider::List);
+        a.list_pct = 60;
+        a.on_mouse(ratatui::crossterm::event::MouseEvent {
+            kind: ratatui::crossterm::event::MouseEventKind::Up(ratatui::crossterm::event::MouseButton::Left),
+            column: 50,
+            row: 10,
+            modifiers: ratatui::crossterm::event::KeyModifiers::empty(),
+        });
+        let keys: Vec<&str> = a.unsaved.iter().copied().collect();
+        assert_eq!(keys, ["folders", "full_header", "icons", "list_height", "theme", "threaded"]);
+        let text = |v: &Setting| match v {
+            Setting::Text(t) => t.clone(),
+            Setting::Flag(b) => b.to_string(),
+            Setting::Number(n) => n.to_string(),
+        };
+        let got: Vec<(String, String)> = a.choices(&a.unsaved).iter().map(|(k, v)| (k.to_string(), text(v))).collect();
+        let want = [
+            ("folders", "false"),
+            ("full_header", "true"),
+            ("icons", "ascii"),
+            ("list_height", "60"),
+            ("theme", "paper"),
+            ("threaded", "true"),
+        ];
+        assert_eq!(got, want.map(|(k, v)| (k.to_string(), v.to_string())));
+        // Each name reads back as the same choice.
+        assert_eq!(crate::theme::index_of(&crate::theme::THEMES[5].config_name()), Some(5));
+        // Tests never write the real file; the list is spent all the same.
+        assert_eq!(a.save_choices(), Ok(()));
+        assert!(a.unsaved.is_empty() && a.save_at.is_none());
+    }
+
+    #[test]
+    fn the_header_keeps_its_height_from_message_to_message() {
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        // Where the line under the header is, for each message.
+        let rule_row =
+            |a: &mut App, w: u16, h: u16| render_text(a, w, h).lines().position(|l| l.contains(&"─".repeat(30)));
+        for (w, h) in [(120, 40), (80, 24), (200, 60)] {
+            let mut rows = std::collections::BTreeMap::new();
+            for id in 0..a.store.messages.len() {
+                if a.store.messages[id].deleted {
+                    continue;
+                }
+                a.sel = Some(id);
+                a.reader_scroll = 0;
+                rows.entry(rule_row(&mut a, w, h)).or_insert_with(Vec::new).push(id);
+            }
+            assert_eq!(rows.len(), 1, "at {w}×{h} the header moves: {rows:?}");
+        }
+        // The full header is there when asked for, and says how to go back.
+        let id = a.store.messages.iter().position(|m| m.subject.starts_with("Your booking")).unwrap();
+        a.sel = Some(id);
+        let short = render_text(&mut a, 120, 40);
+        assert!(short.contains("+1 more") || short.contains("load them"), "{short}");
+        a.execute(crate::app::Cmd::Run(crate::keys::Action::FullHeader));
+        let full = render_text(&mut a, 120, 40);
+        assert!(full.contains("for the short header") && full.contains("load them"), "{full}");
+    }
+
+    #[test]
+    fn every_theme_renders_at_every_size() {
+        let sizes = [(40, 10), (63, 20), (80, 24), (99, 30), (132, 43), (220, 70)];
+        for theme in 0..THEMES.len() {
+            let i = theme % 3;
+            let icons = [IconSet::Nerd, IconSet::Unicode, IconSet::Ascii][i];
+            let depth = [Depth::True, Depth::Ansi256, Depth::Ansi16][i];
+            let mut a = app(theme, icons, depth, theme % 2 == 1);
+            let focuses = [Focus::Sidebar, Focus::List, Focus::Reader];
+            for &(w, h) in &sizes {
+                for folder in (0..a.store.folders.len()).step_by(3) {
+                    a.select_folder(folder);
+                    a.focus = focuses[folder % 3];
+                    render_text(&mut a, w, h);
+                }
+            }
+            for action in [Action::Help, Action::Palette, Action::New, Action::Reply, Action::Labels] {
+                for &(w, h) in &sizes {
+                    a.overlay = None;
+                    a.compose = None;
+                    a.select_folder(0);
+                    a.run(action);
+                    render_text(&mut a, w, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inbox_shows_messages() {
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        let screen = render_text(&mut a, 120, 40);
+        assert!(screen.contains("All Inboxes"));
+        assert!(screen.contains("Ada Lindqvist"));
+    }
+
+    #[test]
+    fn narrow_terminals_get_a_rail() {
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        let screen = render_text(&mut a, 90, 30);
+        assert!(a.rail);
+        assert!(!screen.contains("Unified"));
+        render_text(&mut a, 60, 30);
+        assert!(a.hits.sidebar.is_empty());
+    }
+
+    #[test]
+    fn compose_window_shows_fields() {
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        a.run(Action::New);
+        let screen = render_text(&mut a, 120, 40);
+        assert!(screen.contains("New message"));
+        assert!(screen.contains("Subject"));
+        assert!(!a.hits.compose_fields.is_empty());
+    }
+
+    #[test]
+    fn wide_and_right_to_left_text_keeps_the_columns() {
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        let odd = [
+            ("李小龍", "日本語の件名と全角文字のテスト"),
+            ("שלום עולם", "‏תודה רבה על המכתב"),
+            ("Zoë e\u{301}\u{301}", "combining e\u{301} and ZWJ 👩‍👩‍👧‍👦 family"),
+            ("مرحبا", "مرحبا بالعالم and some English"),
+            ("\u{200b}\u{feff}", "\u{202e}reversed\u{202c} text"),
+        ];
+        let inbox: Vec<usize> = a.msg_ids().into_iter().take(odd.len()).collect();
+        for (&id, (who, what)) in inbox.iter().zip(odd) {
+            let m = &mut a.store.messages[id];
+            m.from.name = who.to_string();
+            m.subject = what.to_string();
+        }
+        a.rebuild();
+        for w in [100u16, 72, 140] {
+            let mut t = Terminal::new(TestBackend::new(w, 30)).unwrap();
+            t.draw(|f| draw(f, &mut a)).unwrap();
+            let buf = t.backend().buffer();
+            let rows: Vec<String> = (0..30u16)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<Vec<_>>().join("\u{1}"))
+                .collect();
+            // Message rows: a time like 07:42 in the list's first column.
+            let mut time_cols = Vec::new();
+            let mut ends = Vec::new();
+            for y in 0..30u16 {
+                let cells: Vec<&str> = (0..w).map(|x| buf[(x, y)].symbol()).collect();
+                let joined: String = cells.concat();
+                let Some(time_at) = (0..w as usize).find(|&x| {
+                    x + 5 <= cells.len()
+                        && cells[x..x + 5].iter().enumerate().all(|(k, c)| {
+                            let ch = c.chars().next().unwrap_or(' ');
+                            if k == 2 { ch == ':' } else { ch.is_ascii_digit() }
+                        })
+                }) else {
+                    continue;
+                };
+                if joined.contains('│') || time_at > (w as usize) / 2 {
+                    continue;
+                }
+                time_cols.push(time_at);
+                // The read dot at the end of the row.
+                let end = (0..w as usize).rev().find(|&x| cells[x] == "●" || cells[x] == "○").unwrap_or(0);
+                ends.push((y, end));
+            }
+            if std::env::var_os("TUIMAIL_SHOW").is_some() && w == 100 {
+                for y in 0..12u16 {
+                    eprintln!("{}", (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>());
+                }
+            }
+            for cell in buf.content.iter() {
+                assert!(
+                    !cell.symbol().contains(['\u{202e}', '\u{200f}', '\u{feff}', '\u{200b}']),
+                    "a bidi control on screen"
+                );
+                // A cell never holds more than it's wide for.
+                assert!(fmt::width(cell.symbol()) <= 2, "{:?}", cell.symbol());
+            }
+            assert!(time_cols.len() >= 5, "{w}: rows found {}\n{}", time_cols.len(), rows.join("\n"));
+            assert!(time_cols.windows(2).all(|p| p[0] == p[1]), "{w}: times line up: {time_cols:?}");
+            let first = ends[0].1;
+            assert!(ends.iter().all(|(_, e)| *e == first), "{w}: row ends line up: {ends:?}");
+        }
+    }
+}

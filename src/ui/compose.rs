@@ -1,0 +1,349 @@
+//! The compose window: centred over the dimmed mail view, with the header
+//! fields, attachment chips, the body (or its Markdown preview), and
+//! address suggestions under the field being typed in.
+
+use ratatui::{
+    buffer::Buffer,
+    layout::{Position, Rect},
+    style::Style,
+};
+
+use super::{account_color, bold, fg, fmt, frame, italic, paint, paint_sel, surface};
+use crate::app::App;
+use crate::compose::{Compose, Field};
+use crate::data::Addr;
+use crate::editor::LineInput;
+use crate::glyphs::Glyphs;
+use crate::keys::Action;
+use crate::markdown;
+use crate::theme::Palette;
+
+const LABEL_W: u16 = 9;
+
+pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyphs) -> Option<Position> {
+    let w = area.width.saturating_sub(6).min(100).max(area.width.min(40));
+    let h = area.height.saturating_sub(2).min(40).max(area.height.min(12));
+    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    let bg = surface(p);
+    let (title, hints, pgp, format) = {
+        let c = app.compose.as_deref()?;
+        let km = &app.keymap;
+        let hint = |a: Action, what: &str| {
+            let k = km.hint(a);
+            if k.is_empty() { String::new() } else { format!("{k} {what}") }
+        };
+        let keyed = app.crypt.secret_for(&app.store.accounts[c.account].address).is_some();
+        let hints = [
+            hint(Action::Send, "send"),
+            if c.html { hint(Action::Preview, if c.preview { "edit" } else { "preview" }) } else { String::new() },
+            hint(Action::Attach, "attach"),
+            hint(Action::PlainText, if c.html { "plain" } else { "HTML" }),
+            if keyed {
+                hint(Action::Encrypt, if c.encrypt { "don't encrypt" } else { "encrypt" })
+            } else {
+                String::new()
+            },
+            hint(Action::SaveDraft, "save"),
+            "Esc close".to_string(),
+        ];
+        let format = if c.html { "text and HTML" } else { "plain text only" };
+        (c.title(), hints, app.compose_pgp_note(c), format)
+    };
+    frame(buf, r, p, g, title, bg);
+    let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
+    let accounts: Vec<(String, String, f32)> =
+        app.store.accounts.iter().map(|a| (a.name.to_string(), a.address.to_string(), a.hue)).collect();
+    let c = app.compose.as_deref_mut()?;
+
+    // Saved state, top right.
+    let state = if c.preview {
+        "Markdown preview".to_string()
+    } else if c.dirty {
+        "Editing".to_string()
+    } else if c.saved_at.is_some() {
+        "Draft saved".to_string()
+    } else {
+        String::new()
+    };
+    if !state.is_empty() {
+        paint::put_right(buf, r, r.right().saturating_sub(3), r.y, &format!(" {state} "), italic(p.faint));
+    }
+    // What it goes as, on the bottom edge.
+    paint::put_right(buf, r, r.right().saturating_sub(3), r.bottom() - 1, &format!(" {format} "), italic(p.faint));
+
+    let mut fields = Vec::new();
+    let mut cursor = None;
+    let mut y = inner.y + 1;
+    let x_label = inner.x + 2;
+    let x_val = x_label + LABEL_W;
+    let val_w = inner.right().saturating_sub(x_val + 2);
+    let row = |y: u16| Rect::new(inner.x, y, inner.width, 1);
+    let mut suggest_anchor = None;
+
+    for f in [Field::From, Field::To, Field::Cc, Field::Bcc, Field::Subject] {
+        if y >= inner.bottom() {
+            break;
+        }
+        let focused = c.field == f;
+        if focused {
+            paint::put(buf, inner, inner.x, y, g.bar, fg(p.accent));
+        }
+        let label = match f {
+            Field::From => "From",
+            Field::To => "To",
+            Field::Cc => "Cc",
+            Field::Bcc => "Bcc",
+            _ => "Subject",
+        };
+        let empty = match f {
+            Field::Cc => c.cc.is_empty(),
+            Field::Bcc => c.bcc.is_empty(),
+            _ => false,
+        };
+        let lstyle = if focused {
+            bold(p.accent)
+        } else if empty {
+            fg(p.faint)
+        } else {
+            fg(p.dim)
+        };
+        paint::put(buf, inner, x_label, y, label, lstyle);
+        match f {
+            Field::From => {
+                let (name, addr, hue) = &accounts[c.account];
+                let mut x = paint::put(buf, inner, x_val, y, g.dot, fg(account_color(p, *hue)));
+                x = paint::put(buf, inner, x + 1, y, name, bold(p.strong));
+                paint::put_fit(buf, inner, x + 2, y, addr, inner.right().saturating_sub(x + 4), fg(p.dim));
+                if focused && accounts.len() > 1 {
+                    paint::put_right(buf, inner, inner.right() - 2, y, "← → change", italic(p.faint));
+                }
+            }
+            Field::Subject => {
+                let pos = line(buf, inner, x_val, y, val_w, &c.subject, focused, "No subject", bold(p.strong), p);
+                if focused {
+                    cursor = Some(pos);
+                }
+            }
+            _ => {
+                let input = match f {
+                    Field::To => &c.to,
+                    Field::Cc => &c.cc,
+                    _ => &c.bcc,
+                };
+                if focused {
+                    let ph = if f == Field::To { "Name or address" } else { "" };
+                    let pos = line(buf, inner, x_val, y, val_w, input, true, ph, fg(p.strong), p);
+                    cursor = Some(pos);
+                    suggest_anchor = Some((x_val, y + 1));
+                } else {
+                    people(buf, inner, x_val, y, val_w, &input.text(), p);
+                }
+            }
+        }
+        fields.push((row(y), f));
+        y += 1;
+    }
+
+    if !c.attachments.is_empty() && y < inner.bottom() {
+        let focused = c.field == Field::Attachments;
+        if focused {
+            paint::put(buf, inner, inner.x, y, g.bar, fg(p.accent));
+        }
+        paint::put(buf, inner, x_label, y, "Files", if focused { bold(p.accent) } else { fg(p.dim) });
+        let mut x = x_val;
+        for (i, a) in c.attachments.iter().enumerate() {
+            let chip = format!(" {} {} ", g.attach, a.name);
+            let style =
+                if focused && i == c.attach_sel { bold(p.sel_fg).bg(p.sel_bg) } else { fg(p.link).bg(p.sel_idle) };
+            let cw = fmt::width(&chip) as u16;
+            if x + cw > inner.right().saturating_sub(2) {
+                paint::put(buf, inner, x, y, g.more.split(' ').next().unwrap_or("…"), fg(p.faint));
+                break;
+            }
+            x = paint::put(buf, inner, x, y, &chip, style);
+            x = paint::put(buf, inner, x, y, &format!(" {}", a.size), fg(p.faint)) + 2;
+        }
+        if focused {
+            paint::put_right(buf, inner, inner.right() - 2, y, "⌫ remove", italic(p.faint));
+        }
+        fields.push((row(y), Field::Attachments));
+        y += 1;
+    }
+
+    // What PGP will do with it.
+    if let Some((note, warn)) = &pgp
+        && y < inner.bottom()
+    {
+        paint::put(buf, inner, x_label, y, "PGP", fg(p.dim));
+        let mark = if c.encrypt { g.lock } else { g.seal };
+        let x = paint::put(buf, inner, x_val, y, mark, fg(if *warn { p.flag } else { p.accent }));
+        paint::put_fit(buf, inner, x + 1, y, note, val_w.saturating_sub(2), fg(if *warn { p.flag } else { p.fg }));
+        y += 1;
+    }
+
+    // Rule between the header and the body.
+    paint::hline(buf, inner, inner.x + 1, y, inner.width.saturating_sub(2), g.rule, fg(p.rule));
+    y += 1;
+
+    // Footer: a warning, or the keys that matter here.
+    let foot_y = inner.bottom().saturating_sub(1);
+    let body_rect = Rect::new(x_label, y + 1, inner.right().saturating_sub(x_label + 2), foot_y.saturating_sub(y + 2));
+    if let Some(wmsg) = &c.warning {
+        let x = paint::put(buf, inner, x_label, foot_y, g.flag, fg(p.flag));
+        paint::put_fit(buf, inner, x + 1, foot_y, wmsg, inner.right().saturating_sub(x + 3), bold(p.flag));
+    } else {
+        let mut x = x_label;
+        let end = inner.right();
+        for h in hints.iter().filter(|h| !h.is_empty()) {
+            let w = fmt::width(h) as u16;
+            if x + w + 2 > end {
+                break;
+            }
+            let (k, rest) = h.split_once(' ').unwrap_or((h, ""));
+            x = paint::put(buf, inner, x, foot_y, k, fg(p.accent));
+            x = paint::put(buf, inner, x + 1, foot_y, rest, fg(p.dim)) + 3;
+        }
+    }
+
+    // Body.
+    if body_rect.height > 0 && body_rect.width > 4 {
+        let focused = c.field == Field::Body;
+        if focused {
+            paint::vline(buf, inner, inner.x, body_rect.y, body_rect.height, g.bar, fg(paint::lerp(p.accent, bg, 0.5)));
+        }
+        if c.preview {
+            let lines = markdown::preview(&c.body.text(), p, body_rect.width as usize);
+            let max = lines.len().saturating_sub(body_rect.height as usize);
+            c.body.scroll = c.body.scroll.min(max);
+            for (i, l) in lines.iter().skip(c.body.scroll).take(body_rect.height as usize).enumerate() {
+                paint::put_line(buf, body_rect, body_rect.x, body_rect.y + i as u16, l);
+            }
+        } else {
+            let pos = body(buf, body_rect, c, focused, p);
+            if focused {
+                cursor = Some(pos);
+            }
+        }
+        fields.push((body_rect, Field::Body));
+    }
+
+    // Suggestions drop down over everything else.
+    let mut sugg_hits = Vec::new();
+    if let Some((sx, sy)) = suggest_anchor.filter(|_| !c.suggestions.is_empty()) {
+        let sw = 60.min(inner.right().saturating_sub(sx + 1));
+        let n = c.suggestions.len() as u16;
+        let box_r = Rect::new(sx.saturating_sub(1), sy, sw + 1, n.min(inner.bottom().saturating_sub(sy)));
+        let sbg = paint::lerp(bg, p.strong, 0.06);
+        paint::fill(buf, box_r, sbg);
+        for (i, a) in c.suggestions.iter().enumerate().take(box_r.height as usize) {
+            let yy = sy + i as u16;
+            let rr = Rect::new(box_r.x, yy, box_r.width, 1);
+            let selected = i == c.suggest_sel;
+            if selected {
+                paint_sel(buf, rr, p, g, true, sbg);
+            }
+            let mut x =
+                paint::put_fit(buf, rr, sx + 1, yy, a.short(), 24, if selected { bold(p.strong) } else { fg(p.fg) });
+            if !a.name.is_empty() {
+                x = paint::put_fit(buf, rr, x + 2, yy, &a.addr, rr.right().saturating_sub(x + 3), fg(p.dim));
+            }
+            let _ = x;
+            sugg_hits.push((rr, i));
+        }
+    }
+
+    app.hits.compose_area = r;
+    app.hits.compose_fields = fields;
+    app.hits.suggestions = sugg_hits;
+    cursor
+}
+
+/// A one-line input with horizontal scrolling; returns the cursor position.
+#[allow(clippy::too_many_arguments)]
+fn line(
+    buf: &mut Buffer,
+    clip: Rect,
+    x: u16,
+    y: u16,
+    w: u16,
+    input: &LineInput,
+    focused: bool,
+    placeholder: &str,
+    style: Style,
+    p: &Palette,
+) -> Position {
+    if input.is_empty() {
+        if !placeholder.is_empty() {
+            paint::put_fit(buf, clip, x, y, placeholder, w, italic(p.faint));
+        }
+        return Position::new(x, y);
+    }
+    let text = input.text();
+    let cx = input.cursor_x() as u16;
+    let skip = if focused { cx.saturating_sub(w.saturating_sub(1)) } else { 0 };
+    let shown = fmt::skip_cols(&text, skip as usize);
+    if focused {
+        paint::put(buf, Rect::new(x, y, w, 1).intersection(clip), x, y, &shown, style);
+    } else {
+        paint::put_fit(buf, clip, x, y, &shown, w, style);
+    }
+    Position::new(x + cx - skip, y)
+}
+
+/// An unfocused recipient field: names, or addresses, kept short; anything
+/// that isn't an address is flagged.
+fn people(buf: &mut Buffer, clip: Rect, x: u16, y: u16, w: u16, text: &str, p: &Palette) {
+    let addrs: Vec<Addr> = text.split(',').filter_map(Addr::parse).collect();
+    let mut cx = x;
+    let end = x + w;
+    for (i, a) in addrs.iter().enumerate() {
+        let piece = if i + 1 < addrs.len() { format!("{}, ", a.short()) } else { a.short().to_string() };
+        let style = if a.looks_valid() { fg(p.strong) } else { fg(p.flag) };
+        let pw = fmt::width(&piece) as u16;
+        if cx + pw > end {
+            let rest = format!("+{}", addrs.len() - i);
+            paint::put(buf, clip, cx.min(end.saturating_sub(rest.len() as u16)), y, &rest, fg(p.dim));
+            return;
+        }
+        cx = paint::put(buf, clip, cx, y, &piece, style);
+    }
+}
+
+/// The body editor, soft-wrapped; returns the cursor position.
+fn body(buf: &mut Buffer, r: Rect, c: &mut Compose, focused: bool, p: &Palette) -> Position {
+    c.body.width = r.width as usize;
+    c.body.height = r.height as usize;
+    if focused {
+        c.body.ensure_visible();
+    }
+    let segs = c.body.segs();
+    c.body.scroll = c.body.scroll.min(segs.len().saturating_sub(1));
+    let text = c.body.text();
+    let sig_row = text.lines().position(|l| l == "-- ");
+    let mut quote_after_sig = None;
+    if let Some(sr) = sig_row {
+        quote_after_sig = text
+            .lines()
+            .enumerate()
+            .skip(sr)
+            .find(|(_, l)| l.starts_with('>') || (l.starts_with("On ") && l.ends_with("wrote:")))
+            .map(|(i, _)| i);
+    }
+    for (i, s) in segs.iter().skip(c.body.scroll).take(r.height as usize).enumerate() {
+        let full = c.body.line(s.row);
+        let in_sig = sig_row.is_some_and(|sr| s.row >= sr) && quote_after_sig.is_none_or(|q| s.row < q);
+        let style = if in_sig {
+            fg(p.faint)
+        } else if full.starts_with('>') || (full.starts_with("On ") && full.ends_with("wrote:")) {
+            fg(p.quote)
+        } else if full.starts_with('#') {
+            bold(p.accent)
+        } else {
+            fg(p.fg)
+        };
+        paint::put(buf, r, r.x, r.y + i as u16, &c.body.seg_text(*s), style);
+    }
+    let (v, x) = c.body.cursor_visual();
+    let vy = v.saturating_sub(c.body.scroll) as u16;
+    Position::new(r.x + (x as u16).min(r.width.saturating_sub(1)), r.y + vy.min(r.height.saturating_sub(1)))
+}

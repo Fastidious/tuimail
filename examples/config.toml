@@ -1,0 +1,106 @@
+# tuimail configuration
+# Copy to ~/.config/tuimail/config.toml (or $XDG_CONFIG_HOME/tuimail/config.toml).
+# Everything is optional; command-line flags win over this file.
+#
+# What you change in the app (F2 theme, F3 icons, F4 colours, Ctrl+T threads,
+# Ctrl+B full header, Ctrl+O folders, dragging the panes) is written back
+# here, so tuimail opens as you left it. Only those lines change; the rest of
+# the file, comments included, stays as it is.
+
+# lantern, paper, mono, catppuccin-mocha, catppuccin-latte, tokyo-night
+theme = "lantern"
+
+# nerd, unicode or ascii. Your font comes from your terminal; this only
+# picks which characters tuimail asks it for.
+icons = "unicode"
+
+# truecolor, 256 or 16. Leave it out to detect it.
+# color = "truecolor"
+
+# Start in threaded view.
+threaded = false
+
+# The reader's full header (every recipient, label and attachment) rather
+# than the short one, which keeps the same height for every message.
+# full_header = false
+
+# The folders panel: shown or not, and how wide (18 to 44 columns).
+# folders = true
+# folders_width = 26
+
+# How much of the right side the message list takes, in percent (20 to 80).
+# list_height = 45
+
+# Where your reply goes: "top" (above the quote) or "bottom" (below it).
+reply = "top"
+
+# Seconds a sent message waits in the Outbox, so Ctrl+Z can take it back.
+# 0 sends at once; at most 60.
+send_delay = 10
+
+# Show a message's HTML rather than its plain text, when it has both.
+# Ctrl+V switches either way.
+prefer_html = false
+
+# How pictures are drawn: auto, kitty, iterm, sixel, blocks or off.
+images = "auto"
+
+# Pictures from the web: "ask" (Ctrl+K › Load pictures from the web) or
+# "never". They never load by themselves.
+remote_images = "ask"
+
+# Send an HTML part made from your Markdown along with the text, so **bold**
+# is bold in mail apps that show HTML. false sends plain text only. Either
+# way, Ctrl+T in the compose window switches it for one message, and a reply
+# to plain-text mail is plain text only.
+send_html = true
+
+# Send your public PGP key with your mail in an Autocrypt header, so the
+# people you write to can encrypt to you.
+autocrypt = true
+
+# New mail on the desktop, through the terminal (OSC 9, 777 or 99):
+# "on" says who it's from and what it's about, "private" only that mail
+# came, "off" nothing. Never while you're looking at tuimail, never an
+# encrypted message's subject. Inside tmux: set -g allow-passthrough on
+notifications = "on"
+
+# Your mail accounts. Ctrl+K › Add account… writes these for you and keeps
+# the password in the system keychain. Gmail and iCloud need only the
+# address; other servers need `imap` ("host", or "host:143" for STARTTLS).
+# [[account]]
+# address = "you@gmail.com"
+#
+# [[account]]
+# name = "Work"
+# from_name = "Your Name"             # how people see you in the From line
+# address = "you@example.com"
+# provider = "imap"                   # gmail, icloud, outlook or imap; guessed from the address
+# imap = "imap.example.com"
+# smtp = "smtp.example.com:587"       # guessed from imap when left out; 465 if no port
+# smtp_security = "starttls"          # or "tls": only for a port that isn't 465 or 587
+# username = "you"                    # if it isn't the address
+# password_command = "pass show mail/work"   # read the password from a command instead
+# ca_file = "~/certs/my-ca.pem"       # trust your own certificate authority
+#
+# [[account]]
+# address = "you@outlook.com"         # Outlook.com signs in with Microsoft in the browser
+# client_id = "…"                     # your own app registration, instead of Thunderbird's
+
+# One signature per sending address. Written in Markdown like the rest of
+# your message.
+[signatures]
+"you@studio.example" = "Studio — type & identity"
+
+# Rebind any action. A string or a list of strings. Modifiers: ctrl, alt,
+# shift. Ctrl+Shift combinations need a terminal that reports them
+# (Ghostty, kitty, WezTerm, foot); give an Alt fallback for the others.
+[keys]
+archive = ["ctrl+e"]
+reply_all = ["ctrl+shift+r", "alt+r"]
+# Every action name:
+# quit help palette next_theme next_icons next_color_depth toggle_folders
+# toggle_threads undo new reply reply_all forward archive delete move labels
+# star toggle_read open_html toggle_html load_pictures send save_draft attach
+# preview check_mail add_account sign_in make_pgp_key export_pgp_key
+# back_up_pgp_key import_pgp_key encrypt sign look_up_keys

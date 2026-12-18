@@ -1,0 +1,202 @@
+.TH TUIMAIL 1 "December 2026" "tuimail 0.1.0" "User Commands"
+.SH NAME
+tuimail \- a calm terminal email client
+.SH SYNOPSIS
+.B tuimail
+.RB [ \-\-theme
+.IR name ]
+.RB [ \-\-icons
+.BR nerd | unicode | ascii ]
+.RB [ \-\-color
+.BR truecolor | 256 | 16 ]
+.RB [ \-\-threaded ]
+.RB [ \-\-demo ]
+.RB [ \-\-no\-config ]
+.RB [ \-\-log
+.IR file ]
+.SH DESCRIPTION
+.B tuimail
+reads and writes mail for Gmail, iCloud, Outlook.com and any IMAP server,
+with folders on the left, messages top right and the one you're reading
+below. Several accounts share one unified inbox.
+.PP
+Mail stays on the server, which is the source of truth: tuimail keeps the
+headers of all of it and the text of the last twelve months in a local
+cache, so reading and searching are instant and work offline. Changes made
+here reach the server; changes made elsewhere arrive here.
+.PP
+With no account configured (or with
+.BR \-\-demo )
+it opens a demo mailbox of four made-up accounts. Nothing in it leaves the
+computer.
+.SH OPTIONS
+.TP
+.BI \-\-theme " name"
+The look: lantern (the default), paper, mono, catppuccin-mocha,
+catppuccin-latte or tokyo-night.
+.TP
+.BI \-\-icons " set"
+nerd (Nerd Font symbols), unicode (the default) or ascii.
+On the Linux console the default is ascii.
+.TP
+.BI \-\-color " depth"
+truecolor, 256 or 16. Found out from the terminal when left out.
+.TP
+.B \-\-threaded
+Start with messages grouped in threads.
+.TP
+.B \-\-demo
+The demo mailbox, whatever the configuration says.
+.TP
+.B \-\-no\-config
+Leave the configuration file unread.
+.TP
+.BI \-\-log " file"
+Write what tuimail does (connections, syncs, errors) to
+.IR file ,
+for a bug report. It holds no mail, names, addresses or passwords.
+.TP
+.BR \-h ", " \-\-help
+Say how to use it.
+.TP
+.BR \-V ", " \-\-version
+Say which version this is.
+.SH KEYS
+Every action is also in the command palette, by name.
+.TP
+.B Ctrl+K
+The command palette: actions, folders, themes, and search.
+.TP
+.B F1
+Every key, page by page.
+.TP
+.B Ctrl+N
+A new message. Markdown becomes HTML as it is sent.
+.TP
+.BR Ctrl+R ", " Alt+R ", " Ctrl+F
+Reply, reply to all, forward.
+.TP
+.BR Ctrl+E ", " Ctrl+D " (or " Delete "), " Ctrl+G ", " Ctrl+L
+Archive, move to Trash, move to a folder, labels.
+.TP
+.BR Ctrl+S ", " Ctrl+U
+Star, mark read or unread.
+.TP
+.B Ctrl+Z
+Undo what you just did, sending included.
+.TP
+.B Ctrl+T
+Threads on and off.
+.TP
+.B Ctrl+B
+The full header (every recipient, label and attachment) or the short one,
+which keeps the same height for every message.
+.TP
+.BR Shift+arrows ", " Ctrl+A
+Pick several messages; all of them here.
+.TP
+.BR F2 ", " F3 ", " F4
+The next theme, icon set, colour depth.
+.TP
+.B F5
+Look for new mail now.
+.TP
+.B Ctrl+Q
+Quit. Mail waiting to go is sent first.
+.PP
+While writing:
+.B Ctrl+Y
+(or
+.BR Ctrl+Enter ,
+or
+.BR Ctrl+J )
+sends,
+.B Ctrl+S
+saves a draft,
+.B Ctrl+O
+attaches a file,
+.B Ctrl+P
+previews the HTML made from the Markdown,
+.B Ctrl+T
+sends plain text only (or with HTML again),
+.B Ctrl+L
+encrypts with PGP. A reply to plain-text mail starts as plain text only.
+Plain text goes out as format=flowed, its long lines broken near 72 columns
+for readers that show them as they come and joined again by mail apps that
+know the format.
+Keys can be changed in the configuration's
+.B [keys]
+table.
+.SH CONFIGURATION
+.I ~/.config/tuimail/config.toml
+(or
+.IR $XDG_CONFIG_HOME/tuimail/config.toml ).
+The first run of
+.B Add account\&...
+writes it; an annotated example comes with the source as
+.IR examples/config.toml .
+Settings include
+.BR theme ,
+.BR icons ,
+.BR color ,
+.BR threaded ,
+.BR reply ,
+.B send_delay
+(seconds a sent message can still be taken back, 10 by default),
+.BR prefer_html ,
+.BR images ,
+.BR remote_images ,
+.BR autocrypt ,
+.B notifications
+(on, private or off),
+.B send_html
+(true sends an HTML part made from the Markdown beside the text; false,
+plain text only),
+.BR full_header ,
+.BR folders ,
+.BR folders_width ,
+.BR list_height ,
+and one
+.B [[account]]
+table per account.
+.PP
+What is changed in the app (theme, icons, colour depth, threads, the full
+header, the folders panel, the panes' sizes) is written back into the file,
+so tuimail opens as it was left; the rest of the file stays as it was.
+.PP
+Passwords are app passwords, kept in the system keychain (Keychain on
+macOS, the Secret Service on Linux), or read from a
+.BR password_command .
+Outlook.com signs in with Microsoft in the browser instead.
+.SH FILES
+.TP
+.I ~/.config/tuimail/config.toml
+Settings and accounts.
+.TP
+.IR ~/Library/Caches/tuimail " (macOS), " ~/.cache/tuimail " (Linux)"
+The cache of mail. Safe to delete: it is fetched again.
+.TP
+.IR "~/Library/Application Support/tuimail" " (macOS), " ~/.local/share/tuimail " (Linux)"
+The Outbox, PGP keys, and crash reports (in
+.IR crashes/ ,
+holding no mail).
+.SH ENVIRONMENT
+.TP
+.BR XDG_CONFIG_HOME ", " XDG_CACHE_HOME ", " XDG_DATA_HOME
+Where the files above go instead.
+.TP
+.B TUIMAIL_ICONS
+An icon set, over the configuration.
+.TP
+.BR TERM ", " TERM_PROGRAM ", " COLORTERM
+How many colours the terminal has, and how it takes notifications.
+.TP
+.B TMUX
+Inside tmux, notifications pass through when tmux allows it
+.RB ( "set \-g allow\-passthrough on" ).
+.SH EXIT STATUS
+0 when it quits normally, 1 for a bad argument or a terminal it can't use,
+101 after a bug (a report is
+written, and the terminal put back as it was).
+.SH SEE ALSO
+The README that comes with the source.

@@ -1,0 +1,2664 @@
+//! Background sync. Each account gets its own thread, async runtime, IMAP
+//! connection and cache handle. The UI sends [`Op`]s and reads [`Event`]s;
+//! the worker keeps the cache in step with the server, which is always the
+//! source of truth: other mail apps keep working alongside this one.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
+use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
+
+use async_imap::extensions::idle::IdleResponse;
+use async_imap::types::{Fetch, Flag, Mailbox, NameAttribute};
+use futures::TryStreamExt;
+use imap_proto::rfc4315::UidSetMember;
+use imap_proto::{Response, ResponseCode, SectionPath, Status};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio_rustls::client::TlsStream;
+
+use crate::account::{Account, Login};
+use crate::cache::{Cache, FolderRow, MessageRow, Wanted, role_name};
+use crate::data::Role;
+use crate::flowed::Flow;
+use crate::mime;
+use crate::smtp::{self, SendError};
+
+type Session = async_imap::Session<TlsStream<TcpStream>>;
+
+/// What the UI asks a worker to do.
+#[derive(Debug)]
+pub enum Op {
+    /// Look for new mail everywhere now.
+    Refresh,
+    /// The computer slept: see if the connection lived, and catch up.
+    Wake,
+    /// Fetch a message's body because someone is reading it.
+    Body(i64),
+    /// Fetch an attachment into `dest`.
+    Attachment {
+        key: i64,
+        section: String,
+        dest: PathBuf,
+        purpose: Purpose,
+    },
+    /// Change flags, folder or labels; or delete for good.
+    Change(Change),
+    /// Store a draft on the server, replacing an older copy.
+    Draft {
+        raw: Vec<u8>,
+        replace: Option<i64>,
+    },
+    /// Put a message that went out in Sent, unless the server already did.
+    FileSent {
+        id: String,
+        raw: Vec<u8>,
+        message_id: String,
+    },
+    Stop,
+}
+
+/// Why an attachment is being fetched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Purpose {
+    /// Open it with its app.
+    Open,
+    /// Save it in Downloads.
+    Save,
+    /// Keep it for a message being written (a forward or a draft).
+    Keep,
+    /// A picture to show in the message.
+    Show,
+    /// The whole message, to decrypt or check its signature.
+    Pgp,
+    /// A calendar invitation, to show what it's for.
+    Invite,
+}
+
+/// A message for the account's SMTP server.
+#[derive(Debug)]
+pub struct SendJob {
+    pub id: String,
+    pub env: smtp::Envelope,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Change {
+    pub key: i64,
+    pub seen: Option<bool>,
+    pub flagged: Option<bool>,
+    pub answered: Option<bool>,
+    /// Move to the folder with this role…
+    pub role: Option<Role>,
+    /// …or, for `Role::Folder`, to this mailbox.
+    pub mailbox: Option<String>,
+    pub add_labels: Vec<String>,
+    pub remove_labels: Vec<String>,
+    pub expunge: bool,
+}
+
+impl Change {
+    pub fn is_empty(&self) -> bool {
+        *self == Change { key: self.key, ..Default::default() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum State {
+    Connecting,
+    Syncing {
+        folder: String,
+        done: usize,
+        total: usize,
+    },
+    Idle,
+    Offline(String),
+    /// The server turned the password down; we wait for a new one.
+    Refused(String),
+}
+
+/// What a worker tells the UI. `account` is the account's index.
+#[derive(Debug)]
+pub enum Event {
+    /// A message's List-Unsubscribe, found after its row was made.
+    List {
+        key: i64,
+        list: String,
+    },
+    /// Someone's Autocrypt header, in mail that just arrived.
+    Autocrypt {
+        from: String,
+        value: String,
+        date: i64,
+    },
+    State {
+        account: usize,
+        state: State,
+    },
+    Folders {
+        account: usize,
+        folders: Vec<FolderRow>,
+    },
+    /// New or changed messages, as the cache now holds them.
+    Rows {
+        account: usize,
+        rows: Vec<MessageRow>,
+    },
+    Removed {
+        keys: Vec<i64>,
+    },
+    /// Bodies now in the cache (from backfill, or joined up because they
+    /// flow), with their previews.
+    Cached {
+        previews: Vec<(i64, String)>,
+    },
+    Body {
+        key: i64,
+        body: String,
+        html: Option<String>,
+    },
+    BodyFailed {
+        key: i64,
+        error: String,
+    },
+    Attachment {
+        key: i64,
+        section: String,
+        result: Result<PathBuf, String>,
+        purpose: Purpose,
+    },
+    /// An outbox message went to the SMTP server (or didn't).
+    Sent {
+        account: usize,
+        id: String,
+        result: Result<(), SendError>,
+    },
+    /// A sent message's copy is in Sent (or couldn't be put there).
+    Filed {
+        id: String,
+        error: Option<String>,
+    },
+    /// A change went through (or didn't); `row` is the message as it now is.
+    Applied {
+        account: usize,
+        key: i64,
+        row: Option<Box<MessageRow>>,
+        error: Option<String>,
+    },
+    NewMail {
+        account: usize,
+        count: usize,
+        latest: String,
+    },
+    Problem {
+        account: usize,
+        text: String,
+    },
+}
+
+pub struct Handle {
+    pub ops: UnboundedSender<Op>,
+    /// Messages to send; dropping it lets the sender finish and stop.
+    pub mail: Option<UnboundedSender<SendJob>>,
+    pub thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Handle {
+    pub fn send(&self, op: Op) {
+        let _ = self.ops.send(op);
+    }
+
+    pub fn send_mail(&self, job: SendJob) -> bool {
+        self.mail.as_ref().is_some_and(|m| m.send(job).is_ok())
+    }
+}
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        let _ = self.ops.send(Op::Stop);
+    }
+}
+
+/// What an account signs in with: a password, or a Microsoft sign-in that
+/// hands out short-lived tokens.
+#[derive(Clone)]
+pub enum Secret {
+    Password(String),
+    Microsoft(std::sync::Arc<crate::oauth::Session>),
+}
+
+impl Secret {
+    /// What to sign in with on the next connection.
+    async fn login(&self) -> Result<Login, Fail> {
+        match self {
+            Secret::Password(p) => Ok(Login::Password(p.clone())),
+            Secret::Microsoft(s) => match s.access().await {
+                Ok(token) => Ok(Login::Bearer(token)),
+                Err(crate::oauth::Trouble::Revoked(why)) => {
+                    Err(Fail::Refused(format!("Microsoft wants you to sign in again ({why}) · Ctrl+K › Sign in again")))
+                }
+                Err(crate::oauth::Trouble::Net(why)) => Err(Fail::Net(why)),
+            },
+        }
+    }
+
+    /// The server turned the token down; true if a fresh one is worth a try.
+    async fn stale(&self) -> bool {
+        match self {
+            Secret::Password(_) => false,
+            Secret::Microsoft(s) => {
+                s.forget().await;
+                true
+            }
+        }
+    }
+}
+
+pub const SYNC_STACK: usize = 256 << 20;
+
+/// A connection that died while the computer slept: made again at once.
+const LOST_TO_SLEEP: &str = "the connection didn't survive the sleep";
+
+/// Start syncing an account. The password was read before this (keychain
+/// access stays off the async runtime).
+pub fn spawn(index: usize, account: Account, secret: Secret, events: Sender<Event>) -> Handle {
+    let (tx, rx) = unbounded_channel();
+    let (mail_tx, mail_rx) = unbounded_channel();
+    let thread = std::thread::Builder::new()
+        .name(format!("sync-{}", account.address))
+        // Parsing a BODYSTRUCTURE recurses once per level of nesting, and a
+        // sender chooses the nesting: room for far more than any server
+        // passes on. Only the pages used are ever memory.
+        .stack_size(SYNC_STACK)
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = events.send(Event::State { account: index, state: State::Offline(e.to_string()) });
+                    return;
+                }
+            };
+            let cache = match Cache::open_default() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = events.send(Event::State { account: index, state: State::Offline(e) });
+                    return;
+                }
+            };
+            let sender = outgoing(index, account.clone(), secret.clone(), mail_rx, events.clone());
+            let mut w = Worker::new(index, account, secret, cache, events, rx);
+            rt.block_on(async move {
+                // Sending runs beside syncing, so a slow upload never holds
+                // up new mail, and an offline IMAP server doesn't stop SMTP.
+                let sender = tokio::spawn(sender);
+                w.run().await;
+                let _ = tokio::time::timeout(Duration::from_secs(30), sender).await;
+            });
+        })
+        .ok();
+    Handle { ops: tx, mail: Some(mail_tx), thread }
+}
+
+/// Send each message as it comes, one connection each.
+async fn outgoing(
+    index: usize,
+    account: Account,
+    secret: Secret,
+    mut jobs: UnboundedReceiver<SendJob>,
+    events: Sender<Event>,
+) {
+    while let Some(job) = jobs.recv().await {
+        let mut result = send_with(&account, &secret, &job).await;
+        // An expired token gets one fresh try.
+        if matches!(result, Err(SendError::Auth(_))) && secret.stale().await {
+            result = send_with(&account, &secret, &job).await;
+        }
+        match &result {
+            Ok(()) => crate::note!("account {index}: sent a message ({} bytes)", job.data.len()),
+            Err(e) => crate::note!("account {index}: sending failed: {}", crate::log::scrub(e.text())),
+        }
+        if events.send(Event::Sent { account: index, id: job.id, result }).is_err() {
+            return;
+        }
+    }
+}
+
+async fn send_with(account: &Account, secret: &Secret, job: &SendJob) -> Result<(), SendError> {
+    match secret.login().await {
+        Ok(how) => smtp::send(account, &how, &job.env, &job.data).await,
+        Err(Fail::Refused(why)) => Err(SendError::Auth(why)),
+        Err(f) => Err(SendError::Later(f.text())),
+    }
+}
+
+/// Try logging in, for the Add account window. Blocks.
+pub fn test_login(account: &Account, how: &Login) -> Result<(), String> {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+    rt.block_on(check_login(account, how))
+}
+
+/// Sign in to both servers and out again.
+pub async fn check_login(account: &Account, how: &Login) -> Result<(), String> {
+    let mut s = connect(account, how).await.map_err(|f| f.text())?;
+    let _ = s.logout().await;
+    smtp::check(account, how)
+        .await
+        .map_err(|e| format!("Reading works, but sending through {} doesn't: {}", account.smtp_host, e.text()))
+}
+
+/// SASL XOAUTH2 for IMAP: the token first; an empty answer to the
+/// details a refusal brings.
+struct Xoauth2(Option<String>);
+
+impl async_imap::Authenticator for Xoauth2 {
+    type Response = String;
+    fn process(&mut self, _challenge: &[u8]) -> String {
+        self.0.take().unwrap_or_default()
+    }
+}
+
+#[derive(Debug)]
+enum Fail {
+    Net(String),
+    Refused(String),
+    Stop,
+}
+
+impl Fail {
+    fn text(self) -> String {
+        match self {
+            Fail::Net(s) | Fail::Refused(s) => s,
+            Fail::Stop => "stopped".into(),
+        }
+    }
+}
+
+impl From<async_imap::error::Error> for Fail {
+    fn from(e: async_imap::error::Error) -> Self {
+        Fail::Net(e.to_string())
+    }
+}
+
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Self {
+        Fail::Net(e.to_string())
+    }
+}
+
+impl From<rusqlite::Error> for Fail {
+    fn from(e: rusqlite::Error) -> Self {
+        Fail::Net(format!("cache: {e}"))
+    }
+}
+
+async fn connect(account: &Account, how: &Login) -> Result<Session, Fail> {
+    let tcp = crate::net::tcp(&account.host, account.port).await.map_err(Fail::Net)?;
+    let tcp = if account.starttls() {
+        let mut plain = async_imap::Client::new(tcp);
+        plain.read_response().await?.ok_or(Fail::Net("no greeting".into()))?;
+        plain.run_command_and_check_ok("STARTTLS", None).await.map_err(|e| Fail::Net(format!("STARTTLS: {e}")))?;
+        plain.into_inner()
+    } else {
+        tcp
+    };
+    let tls = crate::net::tls(tcp, &account.host, account.ca_file.as_deref()).await.map_err(Fail::Net)?;
+    let mut client = async_imap::Client::new(tls);
+    if !account.starttls() {
+        client.read_response().await?.ok_or(Fail::Net("no greeting".into()))?;
+    }
+    let signed = match how {
+        Login::Password(password) => client.login(&account.username, password).await,
+        Login::Bearer(token) => {
+            let sasl = Xoauth2(Some(crate::oauth::xoauth2(&account.username, token)));
+            match client.authenticate("XOAUTH2", sasl).await {
+                Err((async_imap::error::Error::No(m) | async_imap::error::Error::Bad(m), _)) => {
+                    return Err(Fail::Refused(format!(
+                        "{} turned the Microsoft sign-in down ({}) · Ctrl+K › Sign in again",
+                        account.host,
+                        m.trim()
+                    )));
+                }
+                other => other,
+            }
+        }
+    };
+    match signed {
+        Ok(s) => Ok(s),
+        Err((async_imap::error::Error::No(m) | async_imap::error::Error::Bad(m), _)) => Err(Fail::Refused(format!(
+            "{} refused the password ({}) · Ctrl+K › Add account… to enter it again",
+            account.host,
+            m.trim()
+        ))),
+        Err((e, _)) => Err(Fail::Net(e.to_string())),
+    }
+}
+
+fn quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// "1,3,5:9" from a list of UIDs.
+/// The list's line for a message: the start of its text.
+fn preview_of(body: &str) -> String {
+    let mut preview = crate::data::snippet_of(body);
+    if preview.len() > 240 {
+        let cut = (0..=240).rev().find(|i| preview.is_char_boundary(*i)).unwrap_or(0);
+        preview.truncate(cut);
+    }
+    preview
+}
+
+/// The same parts, the plain text's flow now known.
+fn with_flow(parts: &[mime::Part], flow: Flow) -> Vec<mime::Part> {
+    parts.iter().map(|p| if p.kind == 'p' { mime::Part { flow, ..p.clone() } } else { p.clone() }).collect()
+}
+
+pub fn uid_set(uids: &[u32]) -> String {
+    let mut v: Vec<u32> = uids.to_vec();
+    v.sort_unstable();
+    v.dedup();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < v.len() {
+        let start = v[i];
+        let mut end = start;
+        while i + 1 < v.len() && v[i + 1] == end + 1 {
+            i += 1;
+            end = v[i];
+        }
+        out.push(if start == end { start.to_string() } else { format!("{start}:{end}") });
+        i += 1;
+    }
+    out.join(",")
+}
+
+/// List-Unsubscribe from a message's header fields, as kept ("" if none).
+pub(crate) fn list_of(raw: &[u8]) -> String {
+    match mime::raw_header(raw, "List-Unsubscribe") {
+        Some(v) => crate::data::Unsubscribe::keep(&v, mime::raw_header(raw, "List-Unsubscribe-Post").as_deref()),
+        None => String::new(),
+    }
+}
+
+fn flag_text(f: &Flag<'_>) -> String {
+    match f {
+        Flag::Seen => "\\Seen".into(),
+        Flag::Answered => "\\Answered".into(),
+        Flag::Flagged => "\\Flagged".into(),
+        Flag::Deleted => "\\Deleted".into(),
+        Flag::Draft => "\\Draft".into(),
+        Flag::Recent => "\\Recent".into(),
+        Flag::MayCreate => "\\*".into(),
+        Flag::Custom(c) => c.to_string(),
+    }
+}
+
+fn gmail_role(labels: &[String], flags: &[String]) -> &'static str {
+    let has = |l: &str| labels.iter().any(|x| x.eq_ignore_ascii_case(l));
+    if has("\\Draft") || flags.iter().any(|f| f == "\\Draft") {
+        "drafts"
+    } else if has("\\Inbox") {
+        "inbox"
+    } else if has("\\Sent") {
+        "sent"
+    } else {
+        "archive"
+    }
+}
+
+const HEADERS: &str = "BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES AUTOCRYPT \
+                       LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)]";
+/// For rows kept from before List-Unsubscribe was fetched with the rest.
+const LIST_HEADERS: &str = "BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)]";
+const BATCH: usize = 400;
+/// Bodies are kept for this long.
+const BODY_DAYS: i64 = 365;
+/// Text parts larger than this wait until the message is opened.
+const BODY_MAX: u32 = 2_000_000;
+
+#[derive(Default)]
+struct Caps {
+    gmail: bool,
+    condstore: bool,
+    mv: bool,
+    uidplus: bool,
+    idle: bool,
+}
+
+/// Which mailboxes to sync and what each is for.
+#[derive(Default)]
+struct Plan {
+    folders: Vec<FolderRow>,
+    sync: Vec<String>,
+    primary: String,
+    roles: HashMap<&'static str, String>,
+}
+
+impl Plan {
+    fn role_of(&self, path: &str) -> &str {
+        self.folders.iter().find(|f| f.path == path).map(|f| f.role.as_str()).unwrap_or("folder")
+    }
+    fn path(&self, role: &str) -> Option<&String> {
+        self.roles.get(role)
+    }
+}
+
+fn display_name(path: &str, delim: Option<&str>) -> String {
+    let decoded = mime::utf7_decode(path);
+    let d = delim.unwrap_or("/");
+    let stripped = decoded
+        .strip_prefix(&format!("INBOX{d}"))
+        .or_else(|| decoded.strip_prefix(&format!("Inbox{d}")))
+        .unwrap_or(&decoded);
+    if d.is_empty() { stripped.to_string() } else { stripped.replace(d, "/") }
+}
+
+fn role_by_name(path: &str, delim: Option<&str>) -> Option<&'static str> {
+    let last = match delim {
+        Some(d) if !d.is_empty() => path.rsplit(d).next().unwrap_or(path),
+        _ => path,
+    };
+    Some(match last.to_ascii_lowercase().as_str() {
+        "sent" | "sent items" | "sent messages" | "sent mail" => "sent",
+        "drafts" | "draft" => "drafts",
+        "trash" | "deleted items" | "deleted messages" | "bin" => "trash",
+        "junk" | "spam" | "junk e-mail" | "junk email" | "bulk mail" => "spam",
+        "archive" | "archives" => "archive",
+        _ => return None,
+    })
+}
+
+const ROLE_ORDER: [&str; 6] = ["inbox", "drafts", "sent", "archive", "spam", "trash"];
+
+fn canonical(role: &str, gmail: bool) -> &'static str {
+    match role {
+        "inbox" => "Inbox",
+        "drafts" => "Drafts",
+        "sent" => "Sent",
+        "archive" => "Archive",
+        "spam" if gmail => "Spam",
+        "spam" => "Junk",
+        "trash" => "Trash",
+        _ => "",
+    }
+}
+
+/// A mailbox as LIST described it.
+struct Listed {
+    path: String,
+    attrs: Vec<String>,
+    delim: Option<String>,
+}
+
+fn attr_text(a: &NameAttribute<'_>) -> String {
+    match a {
+        NameAttribute::NoInferiors => "\\Noinferiors".into(),
+        NameAttribute::NoSelect => "\\Noselect".into(),
+        NameAttribute::Marked => "\\Marked".into(),
+        NameAttribute::Unmarked => "\\Unmarked".into(),
+        NameAttribute::All => "\\All".into(),
+        NameAttribute::Archive => "\\Archive".into(),
+        NameAttribute::Drafts => "\\Drafts".into(),
+        NameAttribute::Flagged => "\\Flagged".into(),
+        NameAttribute::Junk => "\\Junk".into(),
+        NameAttribute::Sent => "\\Sent".into(),
+        NameAttribute::Trash => "\\Trash".into(),
+        NameAttribute::Extension(e) => e.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Decide what each mailbox is for and which to sync. Gmail (when it says
+/// so and has an All Mail) syncs All Mail, Spam and Trash, its other
+/// folders being labels; everyone else syncs every mailbox.
+fn build_plan(list: &[Listed], gmail_caps: bool) -> (Plan, bool) {
+    let has = |l: &Listed, a: &str| l.attrs.iter().any(|x| x.eq_ignore_ascii_case(a));
+    let gmail = gmail_caps && list.iter().any(|l| has(l, "\\All"));
+    let special = |l: &Listed| -> Option<&'static str> {
+        for (attr, role) in [
+            ("\\All", "archive"),
+            ("\\Archive", "archive"),
+            ("\\Drafts", "drafts"),
+            ("\\Sent", "sent"),
+            ("\\Junk", "spam"),
+            ("\\Trash", "trash"),
+        ] {
+            if has(l, attr) && !(gmail && attr == "\\Archive") {
+                return Some(role);
+            }
+        }
+        if gmail && (has(l, "\\Flagged") || has(l, "\\Important")) {
+            return Some("skip");
+        }
+        None
+    };
+    let mut plan = Plan::default();
+    let mut role_of: Vec<Option<&'static str>> = vec![None; list.len()];
+    // Special-use attributes first, then names, so "Sent" the folder
+    // doesn't beat the one the server marked \Sent.
+    for (i, l) in list.iter().enumerate() {
+        if has(l, "\\Noselect") || has(l, "\\NonExistent") {
+            role_of[i] = Some("skip");
+        } else if l.path.eq_ignore_ascii_case("INBOX") {
+            role_of[i] = Some("inbox");
+        } else if let Some(r) = special(l) {
+            role_of[i] = Some(r);
+        }
+        if let Some(r) = role_of[i].filter(|r| *r != "skip") {
+            if plan.roles.contains_key(r) {
+                role_of[i] = None;
+            } else {
+                plan.roles.insert(r, l.path.clone());
+            }
+        }
+    }
+    for (i, l) in list.iter().enumerate() {
+        if role_of[i].is_some() || gmail {
+            continue;
+        }
+        if let Some(r) = role_by_name(&l.path, l.delim.as_deref()).filter(|r| !plan.roles.contains_key(r)) {
+            plan.roles.insert(r, l.path.clone());
+            role_of[i] = Some(r);
+        }
+    }
+    for (i, l) in list.iter().enumerate() {
+        let (name, role) = match role_of[i] {
+            Some("skip") => continue,
+            Some(r) => (canonical(r, gmail).to_string(), r),
+            None if gmail => (display_name(&l.path, l.delim.as_deref()), "label"),
+            None => (display_name(&l.path, l.delim.as_deref()), "folder"),
+        };
+        plan.folders.push(FolderRow { path: l.path.clone(), name, role: role.into(), ..Default::default() });
+    }
+    let rank = |role: &str| ROLE_ORDER.iter().position(|r| *r == role).unwrap_or(ROLE_ORDER.len());
+    plan.folders.sort_by(|a, b| {
+        rank(&a.role).cmp(&rank(&b.role)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    if gmail {
+        plan.primary = plan.path("archive").cloned().unwrap_or_else(|| "INBOX".into());
+        plan.sync = ["archive", "spam", "trash"].iter().filter_map(|r| plan.path(r).cloned()).collect();
+    } else {
+        plan.primary = plan.path("inbox").cloned().unwrap_or_else(|| "INBOX".into());
+        // Inbox first, then what you look at most, Junk and Trash last.
+        let order = |role: &str| match role {
+            "inbox" => 0,
+            "sent" => 1,
+            "drafts" => 2,
+            "archive" => 3,
+            "spam" => 5,
+            "trash" => 6,
+            _ => 4,
+        };
+        let mut list: Vec<&FolderRow> = plan.folders.iter().collect();
+        list.sort_by_key(|f| order(&f.role));
+        plan.sync = list.into_iter().map(|f| f.path.clone()).collect();
+    }
+    (plan, gmail)
+}
+
+enum Wake {
+    Op(Option<Op>),
+    Data,
+    Timeout,
+}
+
+/// Wait in IDLE until the server has news, `dur` passes, or the UI sends
+/// something. The session comes back either way.
+async fn idle(s: Session, ops: &mut UnboundedReceiver<Op>, dur: Duration) -> Result<(Session, Wake), Fail> {
+    let mut handle = s.idle();
+    handle.init().await?;
+    let wake = {
+        let (fut, stop) = handle.wait_with_timeout(dur);
+        tokio::pin!(fut);
+        tokio::select! {
+            r = &mut fut => match r? {
+                IdleResponse::NewData(_) => Wake::Data,
+                IdleResponse::Timeout => Wake::Timeout,
+                IdleResponse::ManualInterrupt => Wake::Op(None),
+            },
+            op = ops.recv() => {
+                drop(stop);
+                let _ = (&mut fut).await;
+                Wake::Op(Some(op.unwrap_or(Op::Stop)))
+            }
+        }
+    };
+    // After a sleep the connection is often gone; don't wait long to find out.
+    let woke = matches!(wake, Wake::Op(Some(Op::Wake)));
+    let lost = |f: Fail| if woke { Fail::Net(LOST_TO_SLEEP.into()) } else { f };
+    let s = tokio::time::timeout(Duration::from_secs(if woke { 10 } else { 30 }), handle.done())
+        .await
+        .map_err(|_| lost(Fail::Net("the server stopped answering".into())))?
+        .map_err(|e| lost(e.into()))?;
+    Ok((s, wake))
+}
+
+/// Run a command and gather COPYUID / APPENDUID codes from its responses.
+async fn run_codes(s: &mut Session, cmd: &str) -> Result<Vec<(u32, u32)>, Fail> {
+    let id = s.run_command(cmd).await?;
+    let mut map = Vec::new();
+    let take = |code: &Option<ResponseCode<'_>>, map: &mut Vec<(u32, u32)>| match code {
+        Some(ResponseCode::CopyUid(_, src, dst)) => {
+            let expand = |set: &Vec<UidSetMember>| -> Vec<u32> {
+                set.iter()
+                    .flat_map(|m| match m {
+                        UidSetMember::Uid(u) => vec![*u],
+                        UidSetMember::UidRange(r) => r.clone().collect(),
+                    })
+                    .collect()
+            };
+            map.extend(expand(src).into_iter().zip(expand(dst)));
+        }
+        Some(ResponseCode::AppendUid(_, dst)) => {
+            for m in dst {
+                if let UidSetMember::Uid(u) = m {
+                    map.push((0, *u));
+                }
+            }
+        }
+        _ => {}
+    };
+    loop {
+        let Some(res) = s.read_response().await? else { return Err(Fail::Net("connection lost".into())) };
+        match res.parsed() {
+            Response::Done { tag, status, outcome } if *tag == id => {
+                take(&outcome.code, &mut map);
+                return match status {
+                    Status::Ok => Ok(map),
+                    _ => Err(Fail::Net(format!(
+                        "server said no: {}",
+                        outcome
+                            .information
+                            .as_deref()
+                            .unwrap_or(cmd.split(' ').take(2).collect::<Vec<_>>().join(" ").as_str())
+                    ))),
+                };
+            }
+            Response::Data { status: Status::Ok, outcome } => take(&outcome.code, &mut map),
+            _ => {}
+        }
+    }
+}
+
+struct Worker {
+    index: usize,
+    account: Account,
+    secret: Secret,
+    cache: Cache,
+    events: Sender<Event>,
+    ops: UnboundedReceiver<Op>,
+    pending: VecDeque<Op>,
+    caps: Caps,
+    plan: Plan,
+    selected: Option<String>,
+    synced_once: bool,
+    last_full: Instant,
+    backfill_done: bool,
+    /// Where the look at older cached text for format=flowed has got to;
+    /// None once it's done.
+    rewrap_from: Option<i64>,
+    /// Asked to look everywhere for new mail.
+    refresh: bool,
+    /// Mailboxes to sync soon (a change landed there).
+    dirty: Vec<String>,
+}
+
+impl Worker {
+    fn new(
+        index: usize,
+        account: Account,
+        secret: Secret,
+        cache: Cache,
+        events: Sender<Event>,
+        ops: UnboundedReceiver<Op>,
+    ) -> Worker {
+        Worker {
+            index,
+            account,
+            secret,
+            cache,
+            events,
+            ops,
+            pending: VecDeque::new(),
+            caps: Caps::default(),
+            plan: Plan::default(),
+            selected: None,
+            synced_once: false,
+            last_full: Instant::now(),
+            backfill_done: false,
+            rewrap_from: Some(0),
+            refresh: false,
+            dirty: Vec::new(),
+        }
+    }
+
+    fn emit(&self, e: Event) {
+        let _ = self.events.send(e);
+    }
+
+    fn state(&self, state: State) {
+        self.emit(Event::State { account: self.index, state });
+    }
+
+    fn me(&self) -> String {
+        self.account.address.clone()
+    }
+
+    async fn run(&mut self) {
+        let mut backoff = Duration::from_secs(5);
+        let mut fresh_try = true;
+        loop {
+            self.state(State::Connecting);
+            let session = match self.secret.login().await {
+                Ok(how) => connect(&self.account, &how).await,
+                Err(f) => Err(f),
+            };
+            let fail = match session {
+                Ok(s) => {
+                    backoff = Duration::from_secs(5);
+                    fresh_try = true;
+                    match self.serve(s).await {
+                        Ok(()) => return,
+                        Err(f) => f,
+                    }
+                }
+                Err(f) => f,
+            };
+            self.selected = None;
+            // Lost to a sleep: straight back, without showing offline.
+            if matches!(&fail, Fail::Net(m) if m == LOST_TO_SLEEP) {
+                backoff = Duration::from_secs(5);
+                continue;
+            }
+            // A token the server turned down may only have run out: one
+            // more try with a new one.
+            if matches!(fail, Fail::Refused(_)) && fresh_try && self.secret.stale().await {
+                fresh_try = false;
+                continue;
+            }
+            match fail {
+                Fail::Stop => return,
+                Fail::Refused(msg) => {
+                    // Don't keep knocking with a password the server refused;
+                    // accounts get locked that way. Wait to be asked again.
+                    self.state(State::Refused(msg));
+                    loop {
+                        match self.ops.recv().await {
+                            None | Some(Op::Stop) => return,
+                            Some(Op::Refresh) => break,
+                            Some(Op::Wake) => {}
+                            Some(op) => self.pending.push_back(op),
+                        }
+                    }
+                }
+                Fail::Net(msg) => {
+                    self.state(State::Offline(msg));
+                    let until = tokio::time::sleep(backoff);
+                    tokio::pin!(until);
+                    loop {
+                        tokio::select! {
+                            _ = &mut until => break,
+                            op = self.ops.recv() => match op {
+                                None | Some(Op::Stop) => return,
+                                Some(Op::Refresh) => break,
+                                // Awake again, perhaps somewhere with a network.
+                                Some(Op::Wake) => {
+                                    backoff = Duration::from_secs(5) / 2;
+                                    break;
+                                }
+                                Some(op) => self.pending.push_back(op),
+                            }
+                        }
+                    }
+                    backoff = (backoff * 2).min(Duration::from_secs(300));
+                }
+            }
+        }
+    }
+
+    async fn serve(&mut self, mut s: Session) -> Result<(), Fail> {
+        let caps = s.capabilities().await?;
+        self.caps = Caps {
+            gmail: caps.has_str("X-GM-EXT-1"),
+            condstore: caps.has_str("CONDSTORE"),
+            mv: caps.has_str("MOVE"),
+            uidplus: caps.has_str("UIDPLUS"),
+            idle: caps.has_str("IDLE"),
+        };
+        self.plan(&mut s).await?;
+        self.run_ops(&mut s).await?;
+        self.sync_all(&mut s, true).await?;
+        self.synced_once = true;
+        loop {
+            self.run_ops(&mut s).await?;
+            if std::mem::take(&mut self.refresh) {
+                self.sync_all(&mut s, false).await?;
+                continue;
+            }
+            if let Some(path) = self.dirty.pop() {
+                self.dirty.retain(|p| *p != path);
+                self.sync_folder(&mut s, &path).await?;
+                continue;
+            }
+            if !self.backfill_done && self.backfill(&mut s).await? {
+                continue;
+            }
+            if self.rewrap_from.is_some() && self.rewrap(&mut s).await? {
+                continue;
+            }
+            self.state(State::Idle);
+            let full_due = self.last_full.elapsed() >= Duration::from_secs(300);
+            let wake = if full_due {
+                Wake::Timeout
+            } else if self.caps.idle {
+                let primary = self.plan.primary.clone();
+                self.select(&mut s, &primary).await?;
+                let left =
+                    Duration::from_secs(300).saturating_sub(self.last_full.elapsed()).max(Duration::from_secs(5));
+                let (back, wake) = idle(s, &mut self.ops, left).await?;
+                s = back;
+                wake
+            } else {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(60)) => Wake::Data,
+                    op = self.ops.recv() => Wake::Op(Some(op.unwrap_or(Op::Stop))),
+                }
+            };
+            match wake {
+                Wake::Op(None) => {}
+                Wake::Op(Some(Op::Stop)) => {
+                    let _ = s.logout().await;
+                    return Ok(());
+                }
+                Wake::Op(Some(Op::Refresh)) => self.sync_all(&mut s, false).await?,
+                Wake::Op(Some(Op::Wake)) => {
+                    self.check_alive(&mut s).await?;
+                    self.sync_all(&mut s, false).await?;
+                }
+                Wake::Op(Some(op)) => self.pending.push_back(op),
+                Wake::Data => {
+                    let primary = self.plan.primary.clone();
+                    self.sync_folder(&mut s, &primary).await?;
+                }
+                Wake::Timeout => self.sync_all(&mut s, false).await?,
+            }
+        }
+    }
+
+    /// After a sleep: a NOOP, quickly, or the connection counts as lost and
+    /// a new one is made at once.
+    async fn check_alive(&mut self, s: &mut Session) -> Result<(), Fail> {
+        match tokio::time::timeout(Duration::from_secs(10), s.noop()).await {
+            Ok(Ok(())) => {
+                self.refresh = true;
+                Ok(())
+            }
+            _ => {
+                crate::note!("account {}: the connection didn't survive the sleep; reconnecting", self.index);
+                Err(Fail::Net(LOST_TO_SLEEP.into()))
+            }
+        }
+    }
+
+    /// Take what the UI sent, then do it. Stop comes back as an error so
+    /// every caller unwinds.
+    async fn run_ops(&mut self, s: &mut Session) -> Result<(), Fail> {
+        while let Ok(op) = self.ops.try_recv() {
+            self.pending.push_back(op);
+        }
+        // Someone waiting on a body goes first.
+        if let Some(i) = self.pending.iter().position(|o| matches!(o, Op::Body(_)))
+            && i > 0
+        {
+            let op = self.pending.remove(i).expect("index in range");
+            self.pending.push_front(op);
+        }
+        while let Some(op) = self.pending.pop_front() {
+            match op {
+                Op::Stop => {
+                    let _ = s.logout().await;
+                    return Err(Fail::Stop);
+                }
+                Op::Refresh => self.refresh = true,
+                Op::Wake => self.check_alive(s).await?,
+                Op::Body(key) => {
+                    if let Err(Fail::Net(e)) = self.fetch_one_body(s, key).await {
+                        self.emit(Event::BodyFailed { key, error: e.clone() });
+                        return Err(Fail::Net(e));
+                    }
+                }
+                Op::Attachment { key, section, dest, purpose } => {
+                    let result = self.fetch_attachment(s, key, &section, &dest).await;
+                    let lost = matches!(result, Err(Fail::Net(ref e)) if e.contains("connection"));
+                    let result = result.map(|_| dest.clone()).map_err(Fail::text);
+                    self.emit(Event::Attachment { key, section, result, purpose });
+                    if lost {
+                        return Err(Fail::Net("connection lost".into()));
+                    }
+                }
+                Op::Change(c) => {
+                    let key = c.key;
+                    let result = self.apply(s, &c).await;
+                    let row = self.cache.message(key)?.map(Box::new);
+                    match result {
+                        Ok(()) => self.emit(Event::Applied { account: self.index, key, row, error: None }),
+                        Err(Fail::Stop) => return Err(Fail::Stop),
+                        Err(Fail::Net(e) | Fail::Refused(e)) => {
+                            self.emit(Event::Applied { account: self.index, key, row, error: Some(e.clone()) });
+                            if e.contains("connection") || e.contains("Connection") {
+                                return Err(Fail::Net(e));
+                            }
+                        }
+                    }
+                }
+                Op::Draft { raw, replace } => {
+                    if let Err(e) = self.store_draft(s, &raw, replace).await {
+                        self.emit(Event::Problem {
+                            account: self.index,
+                            text: format!("draft not saved: {}", e.text()),
+                        });
+                    }
+                }
+                Op::FileSent { id, raw, message_id } => {
+                    let result = self.file_sent(s, &raw, &message_id).await;
+                    if let Err(Fail::Stop) = result {
+                        return Err(Fail::Stop);
+                    }
+                    let lost = matches!(result, Err(Fail::Net(ref e)) if e.contains("onnection"));
+                    self.emit(Event::Filed { id, error: result.err().map(Fail::text) });
+                    if lost {
+                        return Err(Fail::Net("connection lost".into()));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn select(&mut self, s: &mut Session, path: &str) -> Result<Mailbox, Fail> {
+        let mb = if self.caps.condstore { s.select_condstore(path).await } else { s.select(path).await };
+        match mb {
+            Ok(mb) => {
+                self.selected = Some(path.to_string());
+                Ok(mb)
+            }
+            Err(e) => {
+                self.selected = None;
+                Err(e.into())
+            }
+        }
+    }
+
+    async fn ensure(&mut self, s: &mut Session, path: &str) -> Result<(), Fail> {
+        if self.selected.as_deref() != Some(path) {
+            self.select(s, path).await?;
+        }
+        Ok(())
+    }
+
+    // ── folders ─────────────────────────────────────────────────────────
+
+    async fn plan(&mut self, s: &mut Session) -> Result<(), Fail> {
+        let names: Vec<async_imap::types::Name> = s.list(Some(""), Some("*")).await?.try_collect().await?;
+        let listed: Vec<Listed> = names
+            .iter()
+            .map(|n| Listed {
+                path: n.name().to_string(),
+                attrs: n.attributes().iter().map(attr_text).collect(),
+                delim: n.delimiter().map(str::to_string),
+            })
+            .collect();
+        let (plan, gmail) = build_plan(&listed, self.caps.gmail);
+        self.caps.gmail = gmail;
+        crate::note!(
+            "account {}: {} folders, syncing {} · gmail={} condstore={} move={} uidplus={} idle={}",
+            self.index,
+            listed.len(),
+            plan.sync.len(),
+            self.caps.gmail,
+            self.caps.condstore,
+            self.caps.mv,
+            self.caps.uidplus,
+            self.caps.idle
+        );
+        let gone = self.cache.set_folders(&self.me(), &plan.folders)?;
+        if !gone.is_empty() {
+            self.emit(Event::Removed { keys: gone });
+        }
+        self.emit(Event::Folders { account: self.index, folders: plan.folders.clone() });
+        self.plan = plan;
+        Ok(())
+    }
+
+    // ── sync ────────────────────────────────────────────────────────────
+
+    async fn sync_all(&mut self, s: &mut Session, first: bool) -> Result<(), Fail> {
+        let paths = self.plan.sync.clone();
+        for path in &paths {
+            if !first && *path != self.plan.primary && !self.changed(s, path).await? {
+                continue;
+            }
+            self.sync_folder(s, path).await?;
+            self.run_ops(s).await?;
+        }
+        self.last_full = Instant::now();
+        if !first {
+            self.backfill_done = false;
+        }
+        Ok(())
+    }
+
+    /// Ask STATUS whether a mailbox changed since we last looked.
+    async fn changed(&mut self, s: &mut Session, path: &str) -> Result<bool, Fail> {
+        let Some(known) = self.cache.folder(&self.me(), path)? else { return Ok(true) };
+        if known.uidvalidity == 0 {
+            return Ok(true);
+        }
+        let items = if self.caps.condstore {
+            "(MESSAGES UIDNEXT UIDVALIDITY HIGHESTMODSEQ)"
+        } else {
+            "(MESSAGES UIDNEXT UIDVALIDITY)"
+        };
+        let st = match s.status(path, items).await {
+            Ok(st) => st,
+            Err(_) => return Ok(true),
+        };
+        Ok(st.uid_validity != Some(known.uidvalidity)
+            || st.uid_next != Some(known.uidnext)
+            || st.exists != known.count
+            || (self.caps.condstore && st.highest_modseq.unwrap_or(0) != known.modseq))
+    }
+
+    fn header_query(&self) -> String {
+        let gm = if self.caps.gmail { " X-GM-LABELS X-GM-MSGID" } else { "" };
+        format!("(UID FLAGS INTERNALDATE RFC822.SIZE BODYSTRUCTURE {HEADERS}{gm})")
+    }
+
+    fn row_from(&self, f: &Fetch, path: &str) -> Option<MessageRow> {
+        let uid = f.uid?;
+        let h = f.header().map(mime::parse_header).unwrap_or_default();
+        let flags: Vec<String> = f.flags().map(|x| flag_text(&x)).collect();
+        let labels: Vec<String> =
+            f.gmail_labels().map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default();
+        let role = if self.caps.gmail && self.plan.path("archive").is_some_and(|p| p == path) {
+            gmail_role(&labels, &flags).to_string()
+        } else {
+            self.plan.role_of(path).to_string()
+        };
+        let date = h.date.map(|d| d.timestamp()).or_else(|| f.internal_date().map(|d| d.timestamp())).unwrap_or(0);
+        let layout = f.bodystructure().map(mime::layout).unwrap_or_default();
+        if let (Some(value), Some(from)) = (f.header().and_then(|r| mime::raw_header(r, "Autocrypt")), &h.from) {
+            self.emit(Event::Autocrypt { from: from.addr.clone(), value, date });
+        }
+        let list = f.header().map(list_of).unwrap_or_default();
+        Some(MessageRow {
+            id: 0,
+            account: self.me(),
+            mailbox: path.to_string(),
+            uid,
+            gm_msgid: f.gmail_msg_id().copied(),
+            role,
+            message_id: h.message_id,
+            in_reply_to: h.in_reply_to,
+            references: h.references,
+            from: h.from.unwrap_or_default(),
+            to: h.to,
+            cc: h.cc,
+            subject: h.subject,
+            date,
+            size: f.size.unwrap_or(0),
+            flags,
+            labels,
+            parts: layout.parts(),
+            preview: String::new(),
+            has_body: false,
+            list: Some(list),
+        })
+    }
+
+    async fn sync_folder(&mut self, s: &mut Session, path: &str) -> Result<(), Fail> {
+        let me = self.me();
+        let name = self.plan.folders.iter().find(|f| f.path == path).map(|f| f.name.clone()).unwrap_or(path.into());
+        let mb = self.select(s, path).await?;
+        if crate::log::on() {
+            // Folders by role: their names are yours.
+            let role = self
+                .plan
+                .folders
+                .iter()
+                .find(|f| f.path == path)
+                .map(|f| format!("{:?}", f.role).to_lowercase())
+                .unwrap_or_else(|| "folder".into());
+            crate::note!("account {}: syncing {role} ({} messages)", self.index, mb.exists);
+        }
+        let validity = mb.uid_validity.unwrap_or(0);
+        let mut known = self.cache.folder(&me, path)?.unwrap_or(FolderRow { path: path.into(), ..Default::default() });
+        if known.uidvalidity != 0 && known.uidvalidity != validity {
+            let gone = self.cache.clear_mailbox(&me, path)?;
+            self.emit(Event::Removed { keys: gone });
+            known = FolderRow { path: path.into(), ..Default::default() };
+        }
+        let had_state = known.uidvalidity != 0;
+
+        // New messages, newest first, in batches.
+        let mut have: HashSet<u32> = self.cache.uids(&me, path)?.into_iter().map(|(u, _)| u).collect();
+        let uidnext = mb.uid_next.unwrap_or(0);
+        let mut fresh = Vec::new();
+        if mb.exists > 0 && (uidnext == 0 || uidnext > known.uidnext || have.len() < mb.exists as usize) {
+            let from = if had_state { known.uidnext.max(1) } else { 1 };
+            let found = s.uid_search(format!("UID {from}:*")).await?;
+            let mut new: Vec<u32> = found.into_iter().filter(|u| *u >= from && !have.contains(u)).collect();
+            if had_state && have.len() + new.len() < mb.exists as usize {
+                // Something older is missing (an interrupted first sync).
+                let all = s.uid_search("ALL").await?;
+                new = all.into_iter().filter(|u| !have.contains(u)).collect();
+            }
+            new.sort_unstable_by(|a, b| b.cmp(a));
+            let total = new.len();
+            let query = self.header_query();
+            for (n, chunk) in new.chunks(BATCH).enumerate() {
+                self.state(State::Syncing { folder: name.clone(), done: n * BATCH, total });
+                let fetched: Vec<Fetch> = s.uid_fetch(uid_set(chunk), &query).await?.try_collect().await?;
+                let mut rows: Vec<MessageRow> = fetched.iter().filter_map(|f| self.row_from(f, path)).collect();
+                self.cache.transaction(|c| {
+                    for r in rows.iter_mut() {
+                        r.id = c.put(r)?;
+                    }
+                    Ok(())
+                })?;
+                have.extend(rows.iter().map(|r| r.uid));
+                if self.synced_once {
+                    fresh.extend(rows.iter().filter(|r| r.role == "inbox" && !r.has_flag("\\Seen")).cloned());
+                }
+                self.emit(Event::Rows { account: self.index, rows });
+                // Let the UI's requests through between batches.
+                if !self.ops.is_empty() {
+                    self.run_ops(s).await?;
+                    self.select(s, path).await?;
+                }
+            }
+        }
+
+        // Flags (and Gmail labels) that changed on other devices.
+        if had_state {
+            let gm = if self.caps.gmail { " X-GM-LABELS" } else { "" };
+            let query = match (self.caps.condstore, mb.highest_modseq) {
+                (true, Some(m)) if known.modseq > 0 && m > known.modseq => {
+                    Some(format!("(UID FLAGS{gm}) (CHANGEDSINCE {})", known.modseq))
+                }
+                (true, Some(_)) if known.modseq > 0 => None,
+                _ => Some(format!("(UID FLAGS{gm})")),
+            };
+            if let Some(q) = query
+                && mb.exists > 0
+            {
+                let fetched: Vec<Fetch> = s.uid_fetch("1:*", &q).await?.try_collect().await?;
+                let states = self.cache.states(&me, path)?;
+                let mut changed = Vec::new();
+                for f in &fetched {
+                    let Some(uid) = f.uid else { continue };
+                    let Some((id, old_flags, old_labels)) = states.get(&uid) else { continue };
+                    let mut flags: Vec<String> = f.flags().map(|x| flag_text(&x)).filter(|x| x != "\\Recent").collect();
+                    flags.sort();
+                    let mut old: Vec<String> =
+                        old_flags.split_whitespace().filter(|x| *x != "\\Recent").map(str::to_string).collect();
+                    old.sort();
+                    let labels: Option<Vec<String>> =
+                        f.gmail_labels().map(|l| l.iter().map(|s| s.to_string()).collect());
+                    let labels_changed = labels.as_ref().is_some_and(|l| l.join("\u{1e}") != *old_labels);
+                    if flags != old || labels_changed {
+                        let role = labels
+                            .as_ref()
+                            .filter(|_| self.plan.path("archive").is_some_and(|p| p == path))
+                            .map(|l| gmail_role(l, &flags));
+                        self.cache.set_flags(*id, &flags, labels.as_deref(), role)?;
+                        changed.push(*id);
+                    }
+                }
+                if !changed.is_empty() {
+                    let rows = changed.iter().filter_map(|id| self.cache.message(*id).ok().flatten()).collect();
+                    self.emit(Event::Rows { account: self.index, rows });
+                }
+            }
+        }
+
+        // Messages removed elsewhere.
+        if have.len() != mb.exists as usize {
+            let on_server: HashSet<u32> =
+                if mb.exists == 0 { HashSet::new() } else { s.uid_search("ALL").await?.into_iter().collect() };
+            let gone: Vec<i64> = self
+                .cache
+                .uids(&me, path)?
+                .into_iter()
+                .filter(|(u, _)| !on_server.contains(u))
+                .map(|(_, id)| id)
+                .collect();
+            if !gone.is_empty() {
+                self.cache.remove(&gone)?;
+                self.emit(Event::Removed { keys: gone });
+            }
+        }
+
+        known.uidvalidity = validity;
+        known.uidnext = uidnext;
+        known.modseq = mb.highest_modseq.unwrap_or(0);
+        known.count = mb.exists;
+        self.cache.set_folder_state(&me, &known)?;
+        if !fresh.is_empty() {
+            fresh.sort_by_key(|r| std::cmp::Reverse(r.date));
+            let r = &fresh[0];
+            let who = if r.from.name.is_empty() { r.from.addr.clone() } else { r.from.name.clone() };
+            let latest = format!("{who} — {}", if r.subject.is_empty() { "(no subject)" } else { &r.subject });
+            self.emit(Event::NewMail { account: self.index, count: fresh.len(), latest });
+        }
+        Ok(())
+    }
+
+    // ── bodies ──────────────────────────────────────────────────────────
+
+    /// Fetch bodies for a group of messages in one mailbox with the same
+    /// part layout. Returns (id, plain text, html).
+    async fn fetch_bodies(
+        &mut self,
+        s: &mut Session,
+        list: &[Wanted],
+    ) -> Result<Vec<(i64, String, Option<String>)>, Fail> {
+        let Some(first) = list.first() else { return Ok(Vec::new()) };
+        let layout = mime::Layout::from_parts(&first.parts);
+        let texts: Vec<&mime::Part> = layout.plain.iter().chain(&layout.html).collect();
+        if texts.is_empty() {
+            return Ok(list.iter().map(|w| (w.id, String::new(), None)).collect());
+        }
+        self.ensure(s, &first.mailbox).await?;
+        // Rows kept before flow was looked for: ask again how their text is.
+        let unknown = |w: &Wanted| w.parts.iter().any(|p| p.kind == 'p' && p.flow == Flow::Unknown);
+        let query = format!(
+            "(UID {}{})",
+            texts.iter().map(|p| format!("BODY.PEEK[{}]", p.section)).collect::<Vec<_>>().join(" "),
+            if list.iter().any(unknown) { " BODYSTRUCTURE" } else { "" }
+        );
+        // Same sections across the group; charsets and encodings differ.
+        let by_uid: HashMap<u32, &Wanted> = list.iter().map(|w| (w.uid, w)).collect();
+        let uids: Vec<u32> = list.iter().map(|w| w.uid).collect();
+        let fetched: Vec<Fetch> = s.uid_fetch(uid_set(&uids), &query).await?.try_collect().await?;
+        let mut out = Vec::new();
+        for f in &fetched {
+            let Some(w) = f.uid.and_then(|u| by_uid.get(&u)) else { continue };
+            let mut own = mime::Layout::from_parts(&w.parts);
+            if let Some(p) = own.plain.as_mut()
+                && p.flow == Flow::Unknown
+            {
+                p.flow = f.bodystructure().map(mime::layout).and_then(|l| l.plain).map(|q| q.flow).unwrap_or_default();
+                self.cache.set_parts(w.id, &with_flow(&w.parts, p.flow))?;
+            }
+            let get = |p: &mime::Part| {
+                let path = SectionPath::Part(p.section.split('.').filter_map(|n| n.parse().ok()).collect(), None);
+                f.section(&path).map(|b| mime::decode_text(b, p))
+            };
+            let id = &w.id;
+            let plain = own.plain.as_ref().and_then(get);
+            let html = own.html.as_ref().and_then(get);
+            let body = match (&plain, &html) {
+                (Some(p), _) if !p.trim().is_empty() => p.clone(),
+                (_, Some(h)) => mime::html_to_text(h),
+                (Some(p), None) => p.clone(),
+                (None, None) => String::new(),
+            };
+            out.push((*id, body, html));
+        }
+        Ok(out)
+    }
+
+    /// Find out, for text cached before tuimail read format=flowed, whether
+    /// it flows, and join it up if so. One scan of the cache per call; false
+    /// once it's all been looked at.
+    async fn rewrap(&mut self, s: &mut Session) -> Result<bool, Fail> {
+        let Some(from) = self.rewrap_from else { return Ok(false) };
+        let (list, next) = self.cache.unknown_flow(&self.me(), from, 2000)?;
+        let mut by_box: HashMap<String, Vec<Wanted>> = HashMap::new();
+        for w in list {
+            by_box.entry(w.mailbox.clone()).or_default().push(w);
+        }
+        let mut previews = Vec::new();
+        for (mailbox, list) in by_box {
+            // A mailbox the server won't open is left for another time,
+            // rather than taken for a lost connection.
+            if self.selected.as_deref() != Some(mailbox.as_str()) {
+                let mb =
+                    if self.caps.condstore { s.select_condstore(&mailbox).await } else { s.select(&mailbox).await };
+                self.selected = None;
+                match mb {
+                    Ok(_) => self.selected = Some(mailbox.clone()),
+                    Err(async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_)) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            for chunk in list.chunks(250) {
+                let by_uid: HashMap<u32, &Wanted> = chunk.iter().map(|w| (w.uid, w)).collect();
+                let uids: Vec<u32> = chunk.iter().map(|w| w.uid).collect();
+                let fetched: Vec<Fetch> =
+                    s.uid_fetch(uid_set(&uids), "(UID BODYSTRUCTURE)").await?.try_collect().await?;
+                self.cache.transaction(|c| {
+                    for f in &fetched {
+                        let Some(w) = f.uid.and_then(|u| by_uid.get(&u)) else { continue };
+                        let Some(bs) = f.bodystructure() else { continue };
+                        let flow = mime::layout(bs).plain.map(|p| p.flow).unwrap_or_default();
+                        c.set_parts(w.id, &with_flow(&w.parts, flow))?;
+                        if !flow.is_flowed() {
+                            continue;
+                        }
+                        if let Some((body, html)) = c.body(w.id)? {
+                            let body = flow.apply(body);
+                            let preview = preview_of(&body);
+                            c.set_body(w.id, &body, html.as_deref(), &preview)?;
+                            previews.push((w.id, preview));
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+        if !previews.is_empty() {
+            self.emit(Event::Cached { previews });
+        }
+        self.rewrap_from = next;
+        Ok(next.is_some())
+    }
+
+    fn keep_body(&self, id: i64, body: &str, html: Option<&str>) -> Result<String, Fail> {
+        let preview = preview_of(body);
+        self.cache.set_body(id, body, html, &preview)?;
+        Ok(preview)
+    }
+
+    async fn fetch_one_body(&mut self, s: &mut Session, key: i64) -> Result<(), Fail> {
+        // A row from before List-Unsubscribe was kept: fetch it now.
+        if let Some(row) = self.cache.message(key)?
+            && row.list.is_none()
+        {
+            self.ensure(s, &row.mailbox).await?;
+            let query = format!("(UID {LIST_HEADERS})");
+            let fetched: Vec<Fetch> = s.uid_fetch(row.uid.to_string(), &query).await?.try_collect().await?;
+            let list = fetched.iter().find_map(|f| f.header()).map(list_of).unwrap_or_default();
+            self.cache.set_list(key, &list)?;
+            if !list.is_empty() {
+                self.emit(Event::List { key, list });
+            }
+        }
+        if let Some((body, html)) = self.cache.body(key)? {
+            self.emit(Event::Body { key, body, html });
+            return Ok(());
+        }
+        let Some(row) = self.cache.message(key)? else {
+            self.emit(Event::BodyFailed { key, error: "message is gone".into() });
+            return Ok(());
+        };
+        let w = Wanted { id: key, mailbox: row.mailbox, uid: row.uid, parts: row.parts };
+        let got = self.fetch_bodies(s, std::slice::from_ref(&w)).await?;
+        match got.into_iter().next() {
+            Some((id, body, html)) => {
+                self.keep_body(id, &body, html.as_deref())?;
+                self.emit(Event::Body { key, body, html });
+            }
+            None => self.emit(Event::BodyFailed { key, error: "the server didn't send it".into() }),
+        }
+        Ok(())
+    }
+
+    /// Fetch one batch of the last year's bodies. False when done.
+    async fn backfill(&mut self, s: &mut Session) -> Result<bool, Fail> {
+        let since = chrono::Utc::now().timestamp() - BODY_DAYS * 86_400;
+        let wanted = self.cache.wanted(&self.me(), since, 120)?;
+        if wanted.is_empty() {
+            self.backfill_done = true;
+            return Ok(false);
+        }
+        self.state(State::Syncing { folder: "Message text".into(), done: 0, total: 0 });
+        // Group by mailbox and part layout so each group is one FETCH.
+        let mut groups: HashMap<(String, String), Vec<Wanted>> = HashMap::new();
+        let mut skipped = Vec::new();
+        for w in wanted {
+            let layout = mime::Layout::from_parts(&w.parts);
+            let big = layout.plain.iter().chain(&layout.html).any(|p| p.size > BODY_MAX);
+            if big {
+                skipped.push(w.id);
+                continue;
+            }
+            let key = layout.plain.iter().chain(&layout.html).map(|p| p.section.as_str()).collect::<Vec<_>>().join(",");
+            groups.entry((w.mailbox.clone(), key)).or_default().push(w);
+        }
+        for id in skipped {
+            // Leave it for when it's opened.
+            self.cache.no_body(id)?;
+        }
+        let mut previews = Vec::new();
+        for (_, list) in groups {
+            for chunk in list.chunks(40) {
+                let got = self.fetch_bodies(s, chunk).await?;
+                let returned: HashSet<i64> = got.iter().map(|g| g.0).collect();
+                self.cache.transaction(|c| {
+                    for (id, body, html) in &got {
+                        let preview = preview_of(body);
+                        c.set_body(*id, body, html.as_deref(), &preview)?;
+                        previews.push((*id, preview));
+                    }
+                    for w in chunk.iter().filter(|w| !returned.contains(&w.id)) {
+                        c.no_body(w.id)?;
+                    }
+                    Ok(())
+                })?;
+                if !self.ops.is_empty() {
+                    self.emit(Event::Cached { previews: std::mem::take(&mut previews) });
+                    return Ok(true);
+                }
+            }
+        }
+        self.emit(Event::Cached { previews });
+        Ok(true)
+    }
+
+    async fn fetch_attachment(&mut self, s: &mut Session, key: i64, section: &str, dest: &PathBuf) -> Result<(), Fail> {
+        let row = self.cache.message(key)?.ok_or(Fail::Net("message is gone".into()))?;
+        let part = row.parts.iter().find(|p| p.section == section).cloned();
+        let encoding = part.map(|p| p.encoding).unwrap_or_default();
+        self.ensure(s, &row.mailbox).await?;
+        let fetched: Vec<Fetch> =
+            s.uid_fetch(row.uid.to_string(), format!("(UID BODY.PEEK[{section}])")).await?.try_collect().await?;
+        let path = SectionPath::Part(section.split('.').filter_map(|n| n.parse().ok()).collect(), None);
+        // No section: the whole message.
+        let bytes = fetched
+            .iter()
+            .find_map(|f| if section.is_empty() { f.body() } else { f.section(&path) })
+            .ok_or(Fail::Net("the server didn't send it".into()))?;
+        let data = mime::decode_binary(bytes, &encoding);
+        if let Some(dir) = dest.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(dest, data)?;
+        Ok(())
+    }
+
+    // ── changes ─────────────────────────────────────────────────────────
+
+    async fn store(&mut self, s: &mut Session, uid: u32, what: &str) -> Result<(), Fail> {
+        let _: Vec<Fetch> = s.uid_store(uid.to_string(), what).await?.try_collect().await?;
+        Ok(())
+    }
+
+    async fn expunge_uid(&mut self, s: &mut Session, uid: u32) -> Result<(), Fail> {
+        self.store(s, uid, "+FLAGS.SILENT (\\Deleted)").await?;
+        if self.caps.uidplus {
+            let _: Vec<u32> = s.uid_expunge(uid.to_string()).await?.try_collect().await?;
+        } else {
+            let _: Vec<u32> = s.expunge().await?.try_collect().await?;
+        }
+        Ok(())
+    }
+
+    /// Move a message; returns its UID in the new mailbox if the server said.
+    async fn move_uid(&mut self, s: &mut Session, from: &str, uid: u32, to: &str) -> Result<Option<u32>, Fail> {
+        self.ensure(s, from).await?;
+        let map = if self.caps.mv {
+            run_codes(s, &format!("UID MOVE {uid} {}", quote(to))).await?
+        } else {
+            let map = run_codes(s, &format!("UID COPY {uid} {}", quote(to))).await?;
+            self.store(s, uid, "+FLAGS.SILENT (\\Deleted)").await?;
+            if self.caps.uidplus {
+                let _: Vec<u32> = s.uid_expunge(uid.to_string()).await?.try_collect().await?;
+            }
+            map
+        };
+        Ok(map.iter().find(|(src, _)| *src == uid).map(|(_, dst)| *dst))
+    }
+
+    /// Find a message in a mailbox by its Gmail id or Message-ID.
+    async fn locate(&mut self, s: &mut Session, mailbox: &str, row: &MessageRow) -> Result<Option<u32>, Fail> {
+        self.select(s, mailbox).await?;
+        let q = match (row.gm_msgid, row.message_id.is_empty()) {
+            (Some(g), _) if self.caps.gmail => format!("X-GM-MSGID {g}"),
+            (_, false) => format!("HEADER Message-ID {}", quote(&row.message_id)),
+            _ => return Ok(None),
+        };
+        Ok(s.uid_search(q).await?.into_iter().max())
+    }
+
+    /// Fetch one message's flags and labels and record them.
+    async fn refresh_row(&mut self, s: &mut Session, mailbox: &str, uid: u32, id: i64) -> Result<(), Fail> {
+        self.ensure(s, mailbox).await?;
+        let gm = if self.caps.gmail { " X-GM-LABELS" } else { "" };
+        let fetched: Vec<Fetch> = s.uid_fetch(uid.to_string(), format!("(UID FLAGS{gm})")).await?.try_collect().await?;
+        if let Some(f) = fetched.iter().find(|f| f.uid == Some(uid)) {
+            let flags: Vec<String> = f.flags().map(|x| flag_text(&x)).collect();
+            let labels: Option<Vec<String>> = f.gmail_labels().map(|l| l.iter().map(|s| s.to_string()).collect());
+            let role = if self.caps.gmail && self.plan.path("archive").is_some_and(|p| p == mailbox) {
+                labels.as_ref().map(|l| gmail_role(l, &flags).to_string())
+            } else {
+                Some(self.plan.role_of(mailbox).to_string())
+            };
+            self.cache.set_flags(id, &flags, labels.as_deref(), role.as_deref())?;
+        }
+        Ok(())
+    }
+
+    async fn apply(&mut self, s: &mut Session, c: &Change) -> Result<(), Fail> {
+        let Some(row) = self.cache.message(c.key)? else { return Ok(()) };
+        let mut mailbox = row.mailbox.clone();
+        let mut uid = row.uid;
+
+        // Flags first: they travel with the message if it moves.
+        let mut add = Vec::new();
+        let mut remove = Vec::new();
+        for (want, flag) in [(c.seen, "\\Seen"), (c.flagged, "\\Flagged"), (c.answered, "\\Answered")] {
+            match want {
+                Some(true) => add.push(flag),
+                Some(false) => remove.push(flag),
+                None => {}
+            }
+        }
+        if !add.is_empty() || !remove.is_empty() {
+            self.ensure(s, &mailbox).await?;
+            if !add.is_empty() {
+                self.store(s, uid, &format!("+FLAGS.SILENT ({})", add.join(" "))).await?;
+            }
+            if !remove.is_empty() {
+                self.store(s, uid, &format!("-FLAGS.SILENT ({})", remove.join(" "))).await?;
+            }
+            let mut flags = row.flags.clone();
+            flags.retain(|f| !remove.contains(&f.as_str()) && !add.contains(&f.as_str()));
+            flags.extend(add.iter().map(|f| f.to_string()));
+            self.cache.set_flags(row.id, &flags, None, None)?;
+        }
+
+        // Gmail labels.
+        if self.caps.gmail && (!c.add_labels.is_empty() || !c.remove_labels.is_empty()) {
+            let all = self.plan.path("archive").cloned();
+            if all.as_deref() == Some(mailbox.as_str()) {
+                self.ensure(s, &mailbox).await?;
+                let q = |l: &[String]| l.iter().map(|x| quote(x)).collect::<Vec<_>>().join(" ");
+                if !c.add_labels.is_empty() {
+                    self.store(s, uid, &format!("+X-GM-LABELS ({})", q(&c.add_labels))).await?;
+                }
+                if !c.remove_labels.is_empty() {
+                    self.store(s, uid, &format!("-X-GM-LABELS ({})", q(&c.remove_labels))).await?;
+                }
+                self.refresh_row(s, &mailbox, uid, row.id).await?;
+            }
+        }
+
+        // Folder.
+        let target: Option<String> = match c.role {
+            Some(Role::Folder) => c.mailbox.clone(),
+            Some(r) => Some(role_name(r).to_string()),
+            None => None,
+        };
+        if let Some(target) = target.filter(|_| !c.expunge) {
+            if self.caps.gmail {
+                self.gmail_move(s, &row, &target).await?;
+            } else {
+                let dest = if c.role == Some(Role::Folder) {
+                    target.clone()
+                } else {
+                    match self.plan.path(&target).cloned() {
+                        Some(p) => p,
+                        None if target == "archive" || target == "spam" => {
+                            // Made the first time it's needed, as other apps do.
+                            let name = if target == "archive" { "Archive" } else { "Junk" };
+                            s.create(name).await?;
+                            self.plan(s).await?;
+                            self.plan.path(&target).cloned().unwrap_or_else(|| name.into())
+                        }
+                        None => return Err(Fail::Net(format!("this account has no {target} folder"))),
+                    }
+                };
+                if dest != mailbox {
+                    let new_uid = match self.move_uid(s, &mailbox, uid, &dest).await? {
+                        Some(u) => Some(u),
+                        None => self.locate(s, &dest, &row).await?,
+                    };
+                    match new_uid {
+                        Some(u) => {
+                            let role = self.plan.role_of(&dest).to_string();
+                            self.cache.relocate(row.id, &dest, u, &role)?;
+                            mailbox = dest;
+                            uid = u;
+                        }
+                        None => {
+                            // We'll meet it again when that folder syncs.
+                            self.cache.remove(&[row.id])?;
+                            self.emit(Event::Removed { keys: vec![row.id] });
+                            self.dirty.push(dest);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        if c.expunge {
+            let row = self.cache.message(c.key)?.unwrap_or(row);
+            self.delete_forever(s, &row).await?;
+            self.cache.remove(&[row.id])?;
+        }
+        let _ = (mailbox, uid);
+        Ok(())
+    }
+
+    async fn delete_forever(&mut self, s: &mut Session, row: &MessageRow) -> Result<(), Fail> {
+        let trash = self.plan.path("trash").cloned();
+        let spam = self.plan.path("spam").cloned();
+        let in_bin = Some(&row.mailbox) == trash.as_ref() || Some(&row.mailbox) == spam.as_ref();
+        if self.caps.gmail && !in_bin {
+            // In Gmail, expunging from All Mail only takes labels away; the
+            // message has to go through the Trash.
+            let trash = trash.ok_or(Fail::Net("this account has no Trash".into()))?;
+            let new_uid = match self.move_uid(s, &row.mailbox, row.uid, &trash).await? {
+                Some(u) => Some(u),
+                None => self.locate(s, &trash, row).await?,
+            };
+            if let Some(u) = new_uid {
+                self.ensure(s, &trash).await?;
+                self.expunge_uid(s, u).await?;
+            }
+            return Ok(());
+        }
+        self.ensure(s, &row.mailbox).await?;
+        self.expunge_uid(s, row.uid).await
+    }
+
+    async fn gmail_move(&mut self, s: &mut Session, row: &MessageRow, target: &str) -> Result<(), Fail> {
+        let all = self.plan.path("archive").cloned().ok_or(Fail::Net("no All Mail folder".into()))?;
+        let cur = row.mailbox.clone();
+        match target {
+            "trash" | "spam" => {
+                let dest = self.plan.path(target).cloned().ok_or(Fail::Net(format!("no {target} folder")))?;
+                if dest == cur {
+                    return Ok(());
+                }
+                let new_uid = match self.move_uid(s, &cur, row.uid, &dest).await? {
+                    Some(u) => Some(u),
+                    None => self.locate(s, &dest, row).await?,
+                };
+                match new_uid {
+                    Some(u) => self.cache.relocate(row.id, &dest, u, target)?,
+                    None => {
+                        self.cache.remove(&[row.id])?;
+                        self.emit(Event::Removed { keys: vec![row.id] });
+                    }
+                }
+            }
+            "inbox" | "archive" | "sent" | "drafts" => {
+                let mut uid = row.uid;
+                if cur != all {
+                    // Out of Trash or Spam: back into the Inbox, then find it
+                    // in All Mail.
+                    self.move_uid(s, &cur, row.uid, "INBOX").await?;
+                    match self.locate(s, &all, row).await? {
+                        Some(u) => {
+                            self.cache.relocate(row.id, &all, u, "inbox")?;
+                            uid = u;
+                        }
+                        None => {
+                            self.cache.remove(&[row.id])?;
+                            self.emit(Event::Removed { keys: vec![row.id] });
+                            return Ok(());
+                        }
+                    }
+                }
+                self.ensure(s, &all).await?;
+                match target {
+                    "inbox" => self.store(s, uid, "+X-GM-LABELS (\\Inbox)").await?,
+                    "archive" => self.store(s, uid, "-X-GM-LABELS (\\Inbox)").await?,
+                    _ => {}
+                }
+                self.refresh_row(s, &all, uid, row.id).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Gmail and Outlook.com put what you send in Sent themselves; for the
+    /// rest, look for it first so a server that does too doesn't end up
+    /// with two.
+    async fn file_sent(&mut self, s: &mut Session, raw: &[u8], message_id: &str) -> Result<(), Fail> {
+        if !message_id.is_empty() {
+            self.drop_drafts(s, message_id).await?;
+        }
+        let Some(sent) = self.plan.path("sent").cloned() else { return Ok(()) };
+        let watch = if self.caps.gmail { self.plan.primary.clone() } else { sent.clone() };
+        if !self.caps.gmail && !self.account.provider.files_sent() {
+            self.select(s, &sent).await?;
+            let there = !message_id.is_empty()
+                && !s.uid_search(format!("HEADER Message-ID {}", quote(message_id))).await?.is_empty();
+            if !there {
+                s.append(&sent, Some("(\\Seen)"), None, raw).await?;
+            }
+        }
+        self.dirty.push(watch);
+        Ok(())
+    }
+
+    /// Once a message is sent, the drafts it was saved as go: they share
+    /// its Message-ID. Ask the server, since a draft saved moments ago may
+    /// not be in the cache yet.
+    async fn drop_drafts(&mut self, s: &mut Session, message_id: &str) -> Result<(), Fail> {
+        let Some(drafts) = self.plan.path("drafts").cloned() else { return Ok(()) };
+        self.ensure(s, &drafts).await?;
+        let uids = s.uid_search(format!("HEADER Message-ID {}", quote(message_id))).await?;
+        for uid in uids {
+            let row = MessageRow {
+                account: self.me(),
+                mailbox: drafts.clone(),
+                uid,
+                message_id: message_id.to_string(),
+                role: "drafts".into(),
+                ..Default::default()
+            };
+            let _ = self.delete_forever(s, &row).await;
+        }
+        for row in self.cache.drafts_with(&self.me(), message_id)? {
+            self.cache.remove(&[row.id])?;
+            self.emit(Event::Removed { keys: vec![row.id] });
+        }
+        Ok(())
+    }
+
+    async fn store_draft(&mut self, s: &mut Session, raw: &[u8], replace: Option<i64>) -> Result<(), Fail> {
+        let drafts = self.plan.path("drafts").cloned().ok_or(Fail::Net("this account has no Drafts folder".into()))?;
+        s.append(&drafts, Some("(\\Draft \\Seen)"), None, raw).await?;
+        self.selected = None;
+        if let Some(old) = replace.and_then(|k| self.cache.message(k).ok().flatten())
+            && self.delete_forever(s, &old).await.is_ok()
+        {
+            self.cache.remove(&[old.id])?;
+            self.emit(Event::Removed { keys: vec![old.id] });
+        }
+        let path = if self.caps.gmail { self.plan.primary.clone() } else { drafts };
+        self.dirty.push(path);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::account::AccountConfig;
+    use crate::data::Addr;
+    use std::sync::mpsc::Receiver;
+
+    fn wait(rx: &Receiver<Event>, secs: u64, what: &str, mut want: impl FnMut(&Event) -> bool) -> Event {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(e) => {
+                    if let Event::State { state: State::Offline(m) | State::Refused(m), .. } = &e {
+                        panic!("worker went offline: {m}");
+                    }
+                    if want(&e) {
+                        return e;
+                    }
+                }
+                Err(_) => panic!("timed out waiting for {what}"),
+            }
+        }
+    }
+
+    fn seed(subject: &str, body: &str, from: &str, id: &str, reply_to: &str, attach: bool) -> Vec<u8> {
+        let from = Addr::new("Ann Example", from);
+        let to = [Addr::new("", "me@localhost")];
+        let refs: Vec<String> = if reply_to.is_empty() { vec![] } else { vec![reply_to.to_string()] };
+        mime::build(&mime::Outgoing {
+            from: &from,
+            to: &to,
+            cc: &[],
+            bcc: &[],
+            subject,
+            body,
+            html: None,
+            message_id: id,
+            in_reply_to: reply_to,
+            references: &refs,
+            date: chrono::Local::now(),
+            attachments: if attach { vec![("notes.txt".into(), b"seed potatoes, twine".to_vec())] } else { vec![] },
+        })
+    }
+
+    #[test]
+    fn imap_signs_in_with_a_token() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            for accept in [true, false] {
+                let (client, server) = tokio::io::duplex(1 << 16);
+                let srv = tokio::spawn(async move {
+                    let (r, mut w) = tokio::io::split(server);
+                    let mut r = BufReader::new(r);
+                    w.write_all(b"* OK IMAP4rev1 ready\r\n").await.unwrap();
+                    let mut line = String::new();
+                    r.read_line(&mut line).await.unwrap();
+                    let (tag, rest) = line.split_once(' ').unwrap();
+                    assert_eq!(rest, "AUTHENTICATE XOAUTH2\r\n");
+                    let tag = tag.to_string();
+                    w.write_all(b"+ \r\n").await.unwrap();
+                    let mut sasl = String::new();
+                    r.read_line(&mut sasl).await.unwrap();
+                    if accept {
+                        w.write_all(format!("{tag} OK AUTHENTICATE completed.\r\n").as_bytes()).await.unwrap();
+                    } else {
+                        // The details of a refusal, answered with an empty line.
+                        w.write_all(b"+ eyJzdGF0dXMiOiI0MDEifQ==\r\n").await.unwrap();
+                        let mut empty = String::new();
+                        r.read_line(&mut empty).await.unwrap();
+                        assert_eq!(empty, "\r\n");
+                        w.write_all(format!("{tag} NO AUTHENTICATE failed.\r\n").as_bytes()).await.unwrap();
+                    }
+                    sasl
+                });
+                let mut c = async_imap::Client::new(client);
+                c.read_response().await.unwrap();
+                let got =
+                    c.authenticate("XOAUTH2", Xoauth2(Some(crate::oauth::xoauth2("ada@outlook.com", "T0K")))).await;
+                assert_eq!(got.is_ok(), accept);
+                if !accept {
+                    assert!(matches!(got, Err((async_imap::error::Error::No(_), _))));
+                }
+                let sasl = srv.await.unwrap();
+                assert_eq!(
+                    mime::decode_binary(sasl.trim_end().as_bytes(), "base64"),
+                    b"user=ada@outlook.com\x01auth=Bearer T0K\x01\x01"
+                );
+            }
+        });
+    }
+
+    async fn session(a: &Account, pw: &str) -> Session {
+        connect(a, &Login::Password(pw.into())).await.expect("test login")
+    }
+
+    /// Waking from sleep, against a real server in a container:
+    /// TUIMAIL_IMAP_TEST, TUIMAIL_IMAP_CA as for real_server, and
+    /// TUIMAIL_PAUSE=container, which the test pauses to stand for a
+    /// connection that died while the computer slept.
+    #[test]
+    #[ignore]
+    fn real_wake() {
+        let (Ok(server), Ok(container)) = (std::env::var("TUIMAIL_IMAP_TEST"), std::env::var("TUIMAIL_PAUSE")) else {
+            return;
+        };
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("tuimail-wake-{}", std::process::id()));
+        // SAFETY: as in real_server.
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+        let cfg = AccountConfig {
+            address: format!("wake{}@localhost", std::process::id()),
+            provider: Some("imap".into()),
+            imap: Some(server),
+            ca_file: std::env::var("TUIMAIL_IMAP_CA").ok(),
+            ..Default::default()
+        };
+        let account = Account::from_config(&cfg).unwrap();
+        let docker = |what: &str| {
+            let ok = std::process::Command::new("docker").args([what, &container]).status().map(|s| s.success());
+            assert_eq!(ok.ok(), Some(true), "docker {what}");
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = spawn(0, account, Secret::Password("testpass".into()), tx);
+        let idle = |e: &Event| matches!(e, Event::State { state: State::Idle, .. });
+        wait(&rx, 30, "first sync", idle);
+
+        // A sleep the connection lived through: a NOOP, a look round, idle again.
+        h.send(Op::Wake);
+        let t = Instant::now();
+        wait(&rx, 15, "idle after a harmless wake", idle);
+        eprintln!("lived through it: idle again after {:?}", t.elapsed());
+
+        // One it didn't: the server stops answering.
+        docker("pause");
+        h.send(Op::Wake);
+        let t = Instant::now();
+        let mut saw = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < deadline {
+            if let Ok(Event::State { state, .. }) = rx.recv_timeout(Duration::from_secs(1)) {
+                let offline = matches!(state, State::Offline(_));
+                saw.push((t.elapsed().as_secs(), format!("{state:?}")));
+                if offline {
+                    break;
+                }
+            }
+        }
+        docker("unpause");
+        eprintln!("while paused: {saw:?}");
+        // Straight to a new connection, not a wait as offline.
+        assert!(saw.first().is_some_and(|(at, s)| s == "Connecting" && *at <= 12), "{saw:?}");
+        assert!(saw.iter().any(|(_, s)| s.starts_with("Offline")), "the new connection can't be made while paused");
+        // Awake, the network back: at once, not after the back-off.
+        h.send(Op::Wake);
+        let t = Instant::now();
+        wait(&rx, 20, "idle once the server is back", idle);
+        eprintln!("back: idle after {:?}", t.elapsed());
+        assert!(t.elapsed() < Duration::from_secs(15));
+        h.send(Op::Stop);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Runs against a real IMAP server: set TUIMAIL_IMAP_TEST=host:port and
+    /// TUIMAIL_IMAP_CA=ca.pem (any user, password "testpass"), then
+    /// `cargo test -- --ignored real_server`.
+    #[test]
+    #[ignore]
+    fn real_server() {
+        let Ok(server) = std::env::var("TUIMAIL_IMAP_TEST") else { return };
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("tuimail-it-{}", std::process::id()));
+        // SAFETY: the server tests take turns (ONE_AT_A_TIME), and a worker
+        // reads this only as it starts, before the next test can change it.
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+        let user = format!("it{}@localhost", std::process::id());
+        let cfg = AccountConfig {
+            address: user.clone(),
+            provider: Some("imap".into()),
+            imap: Some(server),
+            ca_file: std::env::var("TUIMAIL_IMAP_CA").ok(),
+            ..Default::default()
+        };
+        let account = Account::from_config(&cfg).expect("account");
+        let pw = "testpass";
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        // Seed: a thread of two, one Latin-1 message, one with an attachment, one sent.
+        rt.block_on(async {
+            let mut s = session(&account, pw).await;
+            for m in ["Drafts", "Sent", "Trash", "Junk"] {
+                let _ = s.create(m).await;
+            }
+            let latin = b"From: Bo <bo@example.net>\r\nTo: me@localhost\r\nSubject: =?iso-8859-1?q?Caf=E9?=\r\nMessage-ID: <l1@example.net>\r\nDate: Thu, 17 Dec 2026 09:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nUn caf=E9 au lait, s'il vous pla=EEt.\r\n".to_vec();
+            let msgs: Vec<(&str, Vec<u8>)> = vec![
+                ("INBOX", seed("Saturday at the allotment?", "Bring the good twine.", "ann@example.org", "<a1@example.org>", "", false)),
+                ("INBOX", seed("Re: Saturday at the allotment?", "And gloves.", "ann@example.org", "<a2@example.org>", "<a1@example.org>", false)),
+                ("INBOX", latin),
+                ("INBOX", seed("Seed list", "See the attached list.", "ann@example.org", "<a3@example.org>", "", true)),
+                ("Sent", seed("Lunch", "Noon works.", "me@localhost", "<s1@localhost>", "", false)),
+                ("INBOX", THUNDERBIRD.to_vec()),
+            ];
+            for (mbox, raw) in msgs {
+                s.append(mbox, Some("()"), None, raw).await.expect("append");
+            }
+            let _ = s.logout().await;
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = spawn(0, account.clone(), Secret::Password(pw.into()), tx);
+        let folders = match wait(&rx, 30, "folders", |e| matches!(e, Event::Folders { .. })) {
+            Event::Folders { folders, .. } => folders,
+            _ => unreachable!(),
+        };
+        let roles: Vec<&str> = folders.iter().map(|f| f.role.as_str()).collect();
+        for r in ["inbox", "drafts", "sent", "trash", "spam"] {
+            assert!(roles.contains(&r), "missing {r} in {roles:?}");
+        }
+        wait(&rx, 60, "idle", |e| matches!(e, Event::State { state: State::Idle, .. }));
+
+        let cache = Cache::open(&tmp.join("tuimail").join("mail.sqlite")).unwrap();
+        let rows = cache.messages(&user).unwrap();
+        assert_eq!(rows.len(), 6, "all seeded messages synced");
+        assert!(rows.iter().all(|r| r.has_body), "bodies backfilled");
+        let cafe = rows.iter().find(|r| r.message_id == "<l1@example.net>").unwrap();
+        assert_eq!(cafe.subject, "Café");
+        let cafe_body = cache.body(cafe.id).unwrap().unwrap().0;
+        assert!(cafe_body.contains("Un café au lait"), "{cafe_body:?} {:?}", cafe.parts);
+        assert_eq!(cache.search(&["twine".into()]).len(), 1, "body text is searchable");
+        // Text sent flowed is whole again, quotes too.
+        let flowed = rows.iter().find(|r| r.message_id == "<t1@example.net>").unwrap().id;
+        assert_eq!(cache.body(flowed).unwrap().unwrap().0.trim_end(), JOINED);
+        let reply = rows.iter().find(|r| r.message_id == "<a2@example.org>").unwrap();
+        assert_eq!(reply.in_reply_to, "<a1@example.org>");
+        let seeds = rows.iter().find(|r| r.message_id == "<a3@example.org>").unwrap();
+        let part = seeds.parts.iter().find(|p| p.kind == 'a').expect("attachment listed").clone();
+        assert_eq!(part.name, "notes.txt");
+
+        // Read, star and archive the first one (Archive doesn't exist yet).
+        let first = rows.iter().find(|r| r.message_id == "<a1@example.org>").unwrap().id;
+        h.send(Op::Change(Change {
+            key: first,
+            seen: Some(true),
+            flagged: Some(true),
+            role: Some(Role::Archive),
+            ..Default::default()
+        }));
+        match wait(&rx, 30, "archive", |e| matches!(e, Event::Applied { key, .. } if *key == first)) {
+            Event::Applied { error, row, .. } => {
+                assert_eq!(error, None);
+                let row = row.expect("still there");
+                assert_eq!(row.role, "archive");
+                assert!(row.has_flag("\\Seen") && row.has_flag("\\Flagged"));
+            }
+            _ => unreachable!(),
+        }
+
+        // Trash, then delete for good.
+        let cafe_id = cafe.id;
+        h.send(Op::Change(Change { key: cafe_id, role: Some(Role::Trash), ..Default::default() }));
+        wait(&rx, 30, "trash", |e| matches!(e, Event::Applied { key, error: None, .. } if *key == cafe_id));
+        h.send(Op::Change(Change { key: cafe_id, expunge: true, ..Default::default() }));
+        match wait(&rx, 30, "expunge", |e| matches!(e, Event::Applied { key, .. } if *key == cafe_id)) {
+            Event::Applied { error, row, .. } => assert!(error.is_none() && row.is_none(), "{error:?}"),
+            _ => unreachable!(),
+        }
+
+        // The attachment, fetched and decoded.
+        let dest = tmp.join("notes.txt");
+        h.send(Op::Attachment {
+            key: seeds.id,
+            section: part.section.clone(),
+            dest: dest.clone(),
+            purpose: Purpose::Save,
+        });
+        match wait(&rx, 30, "attachment", |e| matches!(e, Event::Attachment { .. })) {
+            Event::Attachment { result, .. } => assert_eq!(result.as_deref().ok(), Some(dest.as_path())),
+            _ => unreachable!(),
+        }
+        assert_eq!(std::fs::read(&dest).unwrap(), b"seed potatoes, twine");
+
+        // A draft lands in Drafts.
+        let draft = seed("Plans", "Draft text", &user, "<d1@localhost>", "", false);
+        h.send(Op::Draft { raw: draft, replace: None });
+        wait(
+            &rx,
+            30,
+            "draft",
+            |e| matches!(e, Event::Rows { rows, .. } if rows.iter().any(|r| r.message_id == "<d1@localhost>" && r.role == "drafts")),
+        );
+
+        // New mail arrives while idling.
+        wait(&rx, 30, "idle again", |e| matches!(e, Event::State { state: State::Idle, .. }));
+        rt.block_on(async {
+            let mut s = session(&account, pw).await;
+            let raw = seed("Fresh", "Just in.", "cy@example.org", "<n1@example.org>", "", false);
+            s.append("INBOX", Some("()"), None, raw).await.expect("append");
+            let _ = s.logout().await;
+        });
+        match wait(&rx, 30, "new mail", |e| matches!(e, Event::NewMail { .. })) {
+            Event::NewMail { count, latest, .. } => {
+                assert_eq!(count, 1);
+                assert!(latest.contains("Fresh"), "{latest}");
+            }
+            _ => unreachable!(),
+        }
+
+        // What the server holds now, seen by another client.
+        rt.block_on(async {
+            let mut s = session(&account, pw).await;
+            s.select("Archive").await.expect("Archive was created");
+            assert_eq!(s.uid_search("FLAGGED SEEN").await.unwrap().len(), 1);
+            let trash = s.select("Trash").await.unwrap();
+            assert_eq!(trash.exists, 0, "deleted for good");
+            let inbox = s.select("INBOX").await.unwrap();
+            assert_eq!(inbox.exists, 4);
+            let _ = s.logout().await;
+        });
+        drop(h);
+
+        // Mail an older tuimail kept without knowing it flows: text already
+        // cached is joined up, and text not fetched yet comes joined.
+        let sent = cache.messages(&user).unwrap().into_iter().find(|r| r.message_id == "<s1@localhost>").unwrap().id;
+        cache.age(flowed, Some(std::str::from_utf8(THUNDERBIRD).unwrap().split_once("\r\n\r\n").unwrap().1));
+        cache.age(sent, None);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = spawn(0, account, Secret::Password(pw.into()), tx);
+        let t = Instant::now();
+        while cache.message(flowed).unwrap().unwrap().parts.iter().any(|p| p.kind == 'p' && p.flow != Flow::Flowed) {
+            assert!(t.elapsed() < Duration::from_secs(30), "older text wasn't looked at");
+            let _ = rx.recv_timeout(Duration::from_millis(200));
+        }
+        assert_eq!(cache.body(flowed).unwrap().unwrap().0.trim_end(), JOINED);
+        let sent = cache.message(sent).unwrap().unwrap();
+        assert!(sent.has_body, "fetched with its structure");
+        assert!(sent.parts.iter().all(|p| p.kind != 'p' || p.flow == Flow::Flowed), "{:?}", sent.parts);
+        drop(h);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Flowed the way Thunderbird sends it, with a quote.
+    const THUNDERBIRD: &[u8] = b"From: Tess <tess@example.net>\r\nTo: me@localhost\r\nSubject: Train times\r\nMessage-ID: <t1@example.net>\r\nDate: Thu, 17 Dec 2026 11:00:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8; format=flowed\r\nContent-Transfer-Encoding: 8bit\r\n\r\nThe 9:40 gets in at noon, which leaves us time for lunch before the \r\nmuseum opens.\r\n\r\n> Shall we take the early train, or is that too much for a holiday \r\n> morning?\r\n";
+    const JOINED: &str = "The 9:40 gets in at noon, which leaves us time for lunch before the museum opens.\n\n> Shall we take the early train, or is that too much for a holiday morning?";
+
+    /// The tests against real servers set the cache location, which the
+    /// whole process shares, so they run one at a time.
+    static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn http_get(host: &str, path: &str) -> String {
+        use std::io::{Read, Write};
+        let mut s = std::net::TcpStream::connect(host).expect("mailpit");
+        write!(s, "GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    /// Send for real: TUIMAIL_IMAP_TEST (Dovecot), TUIMAIL_SMTP_TEST and
+    /// TUIMAIL_SMTP_STARTTLS (Mailpit, TLS and STARTTLS), TUIMAIL_MAILPIT
+    /// (the TLS one's web API), TUIMAIL_IMAP_CA. The SMTP servers take
+    /// sam@localhost / testpass.
+    #[test]
+    #[ignore]
+    fn real_send() {
+        let (Ok(imap), Ok(smtp_at), Ok(api)) =
+            (std::env::var("TUIMAIL_IMAP_TEST"), std::env::var("TUIMAIL_SMTP_TEST"), std::env::var("TUIMAIL_MAILPIT"))
+        else {
+            return;
+        };
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("tuimail-send-{}", std::process::id()));
+        // SAFETY: as in real_server.
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+        let cfg = AccountConfig {
+            address: "sam@localhost".into(),
+            from_name: Some("Sam Example".into()),
+            provider: Some("imap".into()),
+            imap: Some(imap),
+            smtp: Some(smtp_at),
+            smtp_security: Some("tls".into()),
+            ca_file: std::env::var("TUIMAIL_IMAP_CA").ok(),
+            ..Default::default()
+        };
+        let account = Account::from_config(&cfg).expect("account");
+        let pw = "testpass";
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let mut s = session(&account, pw).await;
+            for m in ["Drafts", "Sent", "Trash", "Junk"] {
+                let _ = s.create(m).await;
+            }
+            let _ = s.logout().await;
+        });
+
+        // Both servers take the password; a wrong one is told apart.
+        assert_eq!(test_login(&account, &Login::Password(pw.into())), Ok(()));
+        let wrong = rt.block_on(smtp::check(&account, &Login::Password("not it".into())));
+        assert!(matches!(wrong, Err(SendError::Auth(_))), "{wrong:?}");
+        if let Ok(starttls) = std::env::var("TUIMAIL_SMTP_STARTTLS") {
+            let a = Account::from_config(&AccountConfig { smtp: Some(starttls), smtp_security: None, ..cfg.clone() })
+                .unwrap();
+            assert!(a.smtp_starttls());
+            assert_eq!(rt.block_on(smtp::check(&a, &Login::Password(pw.into()))), Ok(()));
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = spawn(0, account.clone(), Secret::Password(pw.into()), tx);
+        wait(&rx, 30, "first sync", |e| matches!(e, Event::State { state: State::Idle, .. }));
+        let mid = mime::new_message_id("sam@localhost");
+        let from = Addr::new("Sam Example", "sam@localhost");
+        let to = [Addr::new("Ada", "ada@example.org")];
+        let bcc = [Addr::new("Hidden", "hidden@example.org")];
+        let body = "Thursday works.\n.a line that starts with a dot\n\n**Bring** the glaze.";
+        let html = crate::markdown::to_html(body);
+        let build = |bcc: &[Addr], html: Option<&str>| {
+            mime::build(&mime::Outgoing {
+                from: &from,
+                to: &to,
+                cc: &[],
+                bcc,
+                subject: "Kiln rota",
+                body,
+                html,
+                message_id: &mid,
+                in_reply_to: "",
+                references: &[],
+                date: chrono::Local::now(),
+                attachments: vec![("rota.txt".into(), b"Mon: Ada".to_vec())],
+            })
+        };
+        // Saved as a draft while it was written.
+        h.send(Op::Draft { raw: build(&[], None), replace: None });
+        let raw = build(&bcc, Some(&html));
+        let env = smtp::Envelope {
+            from: "sam@localhost".into(),
+            to: vec!["ada@example.org".into(), "hidden@example.org".into()],
+        };
+        assert!(h.send_mail(SendJob { id: "t1".into(), env, data: mime::without_bcc(&raw) }));
+        match wait(&rx, 30, "sent", |e| matches!(e, Event::Sent { .. })) {
+            Event::Sent { id, result, .. } => assert_eq!((id.as_str(), result), ("t1", Ok(()))),
+            _ => unreachable!(),
+        }
+        for id in ["t1", "t2"] {
+            // Twice: the second time finds it there and adds nothing.
+            h.send(Op::FileSent { id: id.into(), raw: raw.clone(), message_id: mid.clone() });
+            match wait(&rx, 30, "filed", |e| matches!(e, Event::Filed { .. })) {
+                Event::Filed { id: got, error } => assert_eq!((got.as_str(), error), (id, None)),
+                _ => unreachable!(),
+            }
+        }
+        drop(h);
+
+        rt.block_on(async {
+            let mut s = session(&account, pw).await;
+            let q = format!("HEADER Message-ID {}", quote(&mid));
+            s.select("Sent").await.unwrap();
+            let sent = s.uid_search(&q).await.unwrap();
+            assert_eq!(sent.len(), 1, "one copy in Sent");
+            let uid = *sent.iter().next().unwrap();
+            let f: Vec<Fetch> =
+                s.uid_fetch(uid.to_string(), "(FLAGS BODY.PEEK[HEADER])").await.unwrap().try_collect().await.unwrap();
+            let head = String::from_utf8_lossy(f[0].header().unwrap()).into_owned();
+            assert!(head.contains("hidden@example.org"), "your copy keeps Bcc");
+            assert!(f[0].flags().any(|x| matches!(x, Flag::Seen)));
+            s.select("Drafts").await.unwrap();
+            assert!(s.uid_search(&q).await.unwrap().is_empty(), "the draft is gone");
+            let _ = s.logout().await;
+        });
+
+        // What arrived.
+        let list = http_get(&api, "/api/v1/messages");
+        assert!(list.contains(mid.trim_matches(['<', '>'])), "delivered: {list}");
+        assert!(list.contains("hidden@example.org"), "Bcc got it too");
+        let got = http_get(&api, "/api/v1/message/latest/raw");
+        let got = got.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&got);
+        // Mailpit puts its own Bcc line (from the envelope) and Received
+        // above the message; ours starts at Date.
+        let ours = &got[got.find("\nDate: ").expect("our headers")..];
+        assert!(!ours.contains("hidden@example.org") && !ours.contains("\nBcc:"), "no Bcc in what they got");
+        assert!(ours.contains("Subject: Kiln rota") && ours.contains("From: Sam Example <sam@localhost>"));
+        assert!(ours.contains("\r\n.a line that starts with a dot"), "dots come through as written");
+        assert!(ours.contains("text/html") && ours.contains("rota.txt"));
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    /// PGP for real: encrypted mail from Dovecot opens, its sender's
+    /// Autocrypt key is collected, nothing readable reaches the cache, and
+    /// encrypted mail goes out through Mailpit sealed. As real_send.
+    #[test]
+    #[ignore]
+    fn real_pgp() {
+        use crate::openpgp as op;
+        use crate::seal::{self, Found, How};
+        let (Ok(imap), Ok(smtp_at), Ok(api)) =
+            (std::env::var("TUIMAIL_IMAP_TEST"), std::env::var("TUIMAIL_SMTP_TEST"), std::env::var("TUIMAIL_MAILPIT"))
+        else {
+            return;
+        };
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("tuimail-pgp-{}", std::process::id()));
+        // SAFETY: as in real_server.
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+        let user = format!("pgp{}@localhost", std::process::id());
+        let cfg = AccountConfig {
+            address: user.clone(),
+            from_name: Some("Sam Example".into()),
+            provider: Some("imap".into()),
+            imap: Some(imap),
+            smtp: Some(smtp_at),
+            smtp_security: Some("tls".into()),
+            ca_file: std::env::var("TUIMAIL_IMAP_CA").ok(),
+            ..Default::default()
+        };
+        let account = Account::from_config(&cfg).expect("account");
+        let pw = "testpass";
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        let sam = op::generate("Sam Example", &user).unwrap();
+        let ada = op::generate("Ada", "ada@example.org").unwrap();
+        let (sam_pub, ada_pub) = (sam.to_public_key(), ada.to_public_key());
+        let secret = "the gate code is 4471";
+        let me = [Addr::new("Sam Example", &user)];
+        let from_ada = Addr::new("Ada", "ada@example.org");
+        let o = mime::Outgoing {
+            from: &from_ada,
+            to: &me,
+            cc: &[],
+            bcc: &[],
+            subject: "Allotment gate",
+            body: secret,
+            html: None,
+            message_id: "<gate@example.org>",
+            in_reply_to: "",
+            references: &[],
+            date: chrono::Local::now(),
+            attachments: vec![("plot-map.txt".into(), b"plot 14, by the water butt".to_vec())],
+        };
+        let how = How::Encrypt { to: vec![&sam_pub, &ada_pub], hidden: vec![], signer: &ada };
+        let raw = seal::build(&o, how, Some(&op::autocrypt("ada@example.org", &ada_pub))).unwrap();
+        rt.block_on(async {
+            let mut s = session(&account, pw).await;
+            for m in ["Drafts", "Sent", "Trash", "Junk"] {
+                let _ = s.create(m).await;
+            }
+            s.append("INBOX", Some("()"), None, &raw).await.expect("append");
+            let _ = s.logout().await;
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = spawn(0, account.clone(), Secret::Password(pw.into()), tx);
+        let mut autocrypt = None;
+        let mut row = None;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while (autocrypt.is_none() || row.is_none()) && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_secs(1)) {
+                Ok(Event::Autocrypt { from, value, .. }) => autocrypt = Some((from, value)),
+                Ok(Event::Rows { rows, .. }) => {
+                    if let Some(r) = rows.into_iter().find(|r| r.message_id == "<gate@example.org>") {
+                        row = Some(r);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (from, value) = autocrypt.expect("the Autocrypt header came with the headers");
+        assert_eq!(from, "ada@example.org");
+        let (addr, keys) = op::parse_autocrypt(&value).expect("it parses");
+        assert_eq!(addr, "ada@example.org");
+        assert_eq!(op::fingerprint(&keys[0]), op::fingerprint(&ada_pub));
+        let row = row.expect("the message's row");
+        assert_eq!(row.subject, "...");
+        assert!(row.parts.iter().any(|p| p.mime == "application/pgp-encrypted"), "{:?}", row.parts);
+
+        // The whole message, as the reader asks for it to open it.
+        let dest = tmp.join("whole.eml");
+        h.send(Op::Attachment { key: row.id, section: String::new(), dest: dest.clone(), purpose: Purpose::Pgp });
+        let path = match wait(&rx, 30, "the whole message", |e| matches!(e, Event::Attachment { .. })) {
+            Event::Attachment { result, purpose, .. } => {
+                assert_eq!(purpose, Purpose::Pgp);
+                result.expect("fetched")
+            }
+            _ => unreachable!(),
+        };
+        let whole = std::fs::read(&path).unwrap();
+        let Found::Encrypted(armored) = seal::find(&whole) else { panic!("not PGP/MIME as fetched") };
+        let keys = op::tests::Keys(vec![ada_pub.clone()]);
+        let opened = op::decrypt(&armored, &[&sam], &keys).expect("Sam can read it");
+        assert!(matches!(opened.verdict, op::Verdict::Good { .. }));
+        let inner = seal::read_inner(&opened.data);
+        assert_eq!(inner.subject.as_deref(), Some("Allotment gate"));
+        assert!(inner.text.contains(secret));
+        assert_eq!(inner.attachments[0].2, b"plot 14, by the water butt");
+
+        // Let the body cache fill, then look: nothing readable in it.
+        std::thread::sleep(Duration::from_secs(3));
+        drop(h);
+        std::thread::sleep(Duration::from_millis(500));
+        let mut seen = 0;
+        for e in walk(&tmp) {
+            if e == path {
+                continue;
+            }
+            let bytes = std::fs::read(&e).unwrap_or_default();
+            seen += bytes.len();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("gate code") && !text.contains("Allotment gate"), "readable in {}", e.display());
+        }
+        assert!(seen > 0, "the cache has something in it");
+
+        // Sending: sealed for Ada and Sam, and only that reaches Mailpit.
+        let sam_smtp = Account::from_config(&AccountConfig { address: "sam@localhost".into(), ..cfg.clone() }).unwrap();
+        let from_sam = Addr::new("Sam Example", "sam@localhost");
+        let to_ada = [from_ada.clone()];
+        let mid = mime::new_message_id("sam@localhost");
+        let o = mime::Outgoing {
+            from: &from_sam,
+            to: &to_ada,
+            cc: &[],
+            bcc: &[],
+            subject: "Re: Allotment gate",
+            body: "Got it, see you at ten.",
+            html: None,
+            message_id: &mid,
+            in_reply_to: "<gate@example.org>",
+            references: &["<gate@example.org>".to_string()],
+            date: chrono::Local::now(),
+            attachments: vec![],
+        };
+        let how = How::Encrypt { to: vec![&sam_pub, &ada_pub], hidden: vec![], signer: &sam };
+        let out = seal::build(&o, how, Some(&op::autocrypt("sam@localhost", &sam_pub))).unwrap();
+        let env = smtp::Envelope { from: "sam@localhost".into(), to: vec!["ada@example.org".into()] };
+        rt.block_on(smtp::send(&sam_smtp, &Login::Password(pw.into()), &env, &mime::without_bcc(&out))).expect("sent");
+        let list = http_get(&api, "/api/v1/messages");
+        assert!(list.contains(mid.trim_matches(['<', '>'])), "delivered: {list}");
+        let got = http_get(&api, "/api/v1/message/latest/raw");
+        assert!(got.contains("multipart/encrypted") && got.contains("Subject: ..."), "sealed as it went");
+        assert!(!got.contains("see you at ten") && !got.contains("Allotment"), "nothing readable went");
+        // Past the HTTP answer's own head; Mailpit's lines above ours are
+        // only more header fields.
+        let got = got.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or(&got);
+        let Found::Encrypted(armored) = seal::find(got.as_bytes()) else { panic!("not sealed") };
+        let keys = op::tests::Keys(vec![sam_pub.clone()]);
+        let opened = op::decrypt(&armored, &[&ada], &keys).expect("Ada can read it");
+        assert!(seal::read_inner(&opened.data).text.contains("see you at ten"));
+        let _ = std::fs::remove_dir_all(tmp);
+    }
+
+    fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk(&p));
+            } else {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Time a first sync of an existing big mailbox: TUIMAIL_BULK_USER.
+    #[test]
+    #[ignore]
+    fn bulk_timing() {
+        let (Ok(server), Ok(user)) = (std::env::var("TUIMAIL_IMAP_TEST"), std::env::var("TUIMAIL_BULK_USER")) else {
+            return;
+        };
+        let cfg = AccountConfig {
+            address: user.clone(),
+            provider: Some("imap".into()),
+            imap: Some(server),
+            ca_file: std::env::var("TUIMAIL_IMAP_CA").ok(),
+            ..Default::default()
+        };
+        let account = Account::from_config(&cfg).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        let h = spawn(0, account, Secret::Password("testpass".into()), tx);
+        let mut headers = None;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(600)).expect("event") {
+                Event::State { state: State::Syncing { folder, .. }, .. }
+                    if folder == "Message text" && headers.is_none() =>
+                {
+                    headers = Some(start.elapsed());
+                }
+                Event::State { state: State::Idle, .. } => break,
+                Event::State { state: State::Offline(m), .. } => panic!("{m}"),
+                _ => {}
+            }
+        }
+        println!("headers in {:?}, bodies done in {:?}", headers.unwrap_or_default(), start.elapsed());
+        drop(h);
+    }
+
+    fn listed(rows: &[(&str, &str)]) -> Vec<Listed> {
+        rows.iter()
+            .map(|(attrs, path)| Listed {
+                path: path.to_string(),
+                attrs: attrs.split_whitespace().map(str::to_string).collect(),
+                delim: Some("/".into()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn gmail_folders_are_labels() {
+        let list = listed(&[
+            ("\\HasNoChildren", "INBOX"),
+            ("\\HasNoChildren", "Receipts"),
+            ("\\HasChildren", "Travel"),
+            ("\\HasNoChildren", "Travel/2026"),
+            ("\\HasChildren \\Noselect", "[Gmail]"),
+            ("\\All \\HasNoChildren", "[Gmail]/All Mail"),
+            ("\\Drafts \\HasNoChildren", "[Gmail]/Drafts"),
+            ("\\HasNoChildren \\Important", "[Gmail]/Important"),
+            ("\\HasNoChildren \\Sent", "[Gmail]/Sent Mail"),
+            ("\\HasNoChildren \\Junk", "[Gmail]/Spam"),
+            ("\\Flagged \\HasNoChildren", "[Gmail]/Starred"),
+            ("\\HasNoChildren \\Trash", "[Gmail]/Trash"),
+        ]);
+        let (plan, gmail) = build_plan(&list, true);
+        assert!(gmail);
+        assert_eq!(plan.sync, vec!["[Gmail]/All Mail", "[Gmail]/Spam", "[Gmail]/Trash"]);
+        assert_eq!(plan.primary, "[Gmail]/All Mail");
+        let shown: Vec<(&str, &str)> = plan.folders.iter().map(|f| (f.name.as_str(), f.role.as_str())).collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("Inbox", "inbox"),
+                ("Drafts", "drafts"),
+                ("Sent", "sent"),
+                ("Archive", "archive"),
+                ("Spam", "spam"),
+                ("Trash", "trash"),
+                ("Receipts", "label"),
+                ("Travel", "label"),
+                ("Travel/2026", "label"),
+            ]
+        );
+    }
+
+    #[test]
+    fn icloud_and_dovecot_folders() {
+        let list = listed(&[
+            ("\\HasNoChildren", "Sent"),
+            ("\\HasNoChildren \\Sent", "Sent Messages"),
+            ("\\HasNoChildren \\Drafts", "Drafts"),
+            ("\\HasNoChildren \\Trash", "Deleted Messages"),
+            ("\\HasNoChildren \\Junk", "Junk"),
+            ("\\HasNoChildren \\Archive", "Archive"),
+            ("\\HasNoChildren", "INBOX"),
+            ("\\HasNoChildren", "Notes"),
+            ("\\HasNoChildren", "Trash"),
+        ]);
+        let (plan, gmail) = build_plan(&list, false);
+        assert!(!gmail);
+        assert_eq!(plan.path("sent").map(String::as_str), Some("Sent Messages"), "special-use beats the name");
+        assert_eq!(plan.path("trash").map(String::as_str), Some("Deleted Messages"));
+        assert_eq!(plan.sync.first().map(String::as_str), Some("INBOX"));
+        assert_eq!(plan.sync.len(), 9);
+        let extra: Vec<&str> = plan.folders.iter().filter(|f| f.role == "folder").map(|f| f.name.as_str()).collect();
+        assert_eq!(extra, vec!["Notes", "Sent", "Trash"]);
+        // No special-use at all: names decide.
+        let (plan, _) = build_plan(&listed(&[("", "INBOX"), ("", "INBOX/Sent Items"), ("", "INBOX/Spam")]), false);
+        assert_eq!(plan.path("sent").map(String::as_str), Some("INBOX/Sent Items"));
+        assert_eq!(plan.path("spam").map(String::as_str), Some("INBOX/Spam"));
+    }
+
+    #[test]
+    fn uid_sets_and_roles() {
+        assert_eq!(uid_set(&[5, 1, 2, 3, 9, 8]), "1:3,5,8:9");
+        assert_eq!(gmail_role(&["\\Inbox".into(), "\\Sent".into()], &[]), "inbox");
+        assert_eq!(gmail_role(&["\\Sent".into()], &[]), "sent");
+        assert_eq!(gmail_role(&["Travel".into()], &[]), "archive");
+        assert_eq!(role_by_name("INBOX.Sent Items", Some(".")), Some("sent"));
+        assert_eq!(display_name("INBOX.Clients.Acme", Some(".")), "Clients/Acme");
+        assert_eq!(quote("a\"b\\c"), "\"a\\\"b\\\\c\"");
+    }
+}
