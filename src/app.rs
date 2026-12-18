@@ -13,7 +13,7 @@ use crate::data::{Attachment, Contact, Message, Role, Store};
 use crate::editor::{LineInput, Outcome};
 use crate::fuzzy;
 use crate::glyphs::IconSet;
-use crate::keys::{Action, Key, Keymap};
+use crate::keys::{Action, Key, Keymap, Scope};
 use crate::search;
 use crate::theme::{THEMES, Theme};
 use crate::ui::fmt::{self, Bucket, bucket};
@@ -113,6 +113,47 @@ pub struct Item {
     pub detail: String,
     pub hits: Vec<usize>,
 }
+
+/// The palette's actions by what they're for, everyday ones first. The first
+/// section is only there while writing.
+const SECTIONS: &[(&str, &[Action])] = &[
+    (
+        "This draft",
+        &[
+            Action::Send,
+            Action::SaveDraft,
+            Action::Attach,
+            Action::Preview,
+            Action::PlainText,
+            Action::Encrypt,
+            Action::SignOnly,
+            Action::LookupKeys,
+        ],
+    ),
+    ("Write", &[Action::New, Action::Reply, Action::ReplyAll, Action::Forward, Action::HtmlDefault]),
+    (
+        "Organise",
+        &[
+            Action::Archive,
+            Action::Delete,
+            Action::Move,
+            Action::Labels,
+            Action::Star,
+            Action::ToggleRead,
+            Action::Spam,
+            Action::NotSpam,
+            Action::Unsubscribe,
+            Action::SelectAll,
+            Action::MarkAllRead,
+            Action::Undo,
+        ],
+    ),
+    ("Read", &[Action::ToggleHtml, Action::OpenHtml, Action::OpenText, Action::LoadPictures, Action::FullHeader]),
+    ("View", &[Action::ToggleThreads, Action::ToggleSidebar, Action::NextTheme, Action::NextIcons, Action::NextDepth]),
+    ("Accounts", &[Action::Sync, Action::AddAccount, Action::AccountSettings, Action::SignIn, Action::RemoveAccount]),
+    ("PGP", &[Action::PgpKeys, Action::MakeKey, Action::ImportKey, Action::ExportKey, Action::BackupKey]),
+    ("tuimail", &[Action::Help, Action::Quit]),
+];
 
 pub struct Palette {
     pub input: LineInput,
@@ -1383,76 +1424,25 @@ impl App {
         };
         let strong = 12 * q.chars().filter(|c| !c.is_whitespace()).count() as i32;
 
-        // The order an empty palette shows: everyday actions first.
-        // Writing: what the compose window does first.
-        const WRITING: [Action; 8] = [
-            Action::Send,
-            Action::SaveDraft,
-            Action::Attach,
-            Action::Preview,
-            Action::PlainText,
-            Action::Encrypt,
-            Action::SignOnly,
-            Action::LookupKeys,
-        ];
-        const ORDER: &[Action] = &[
-            Action::New,
-            Action::Reply,
-            Action::ReplyAll,
-            Action::Forward,
-            Action::Archive,
-            Action::Delete,
-            Action::Move,
-            Action::Labels,
-            Action::Star,
-            Action::ToggleRead,
-            Action::SelectAll,
-            Action::MarkAllRead,
-            Action::Spam,
-            Action::NotSpam,
-            Action::Unsubscribe,
-            Action::Undo,
-            Action::ToggleThreads,
-            Action::ToggleSidebar,
-            Action::OpenHtml,
-            Action::OpenText,
-            Action::ToggleHtml,
-            Action::FullHeader,
-            Action::HtmlDefault,
-            Action::LoadPictures,
-            Action::Sync,
-            Action::AddAccount,
-            Action::AccountSettings,
-            Action::RemoveAccount,
-            Action::SignIn,
-            Action::MakeKey,
-            Action::ExportKey,
-            Action::BackupKey,
-            Action::ImportKey,
-            Action::PgpKeys,
-            Action::NextTheme,
-            Action::NextIcons,
-            Action::NextDepth,
-            Action::Help,
-            Action::Quit,
-        ];
+        // With nothing typed, actions are laid out by what they're for. A
+        // search ranks them all together, so the best match stays on top.
         let mut acts = Vec::new();
         let writing = self.compose.is_some();
-        let order: Vec<Action> =
-            if writing { WRITING.iter().chain(ORDER.iter()).copied().collect() } else { ORDER.to_vec() };
-        for a in order {
-            if !self.offered(a) {
-                continue;
-            }
-            if let Some((s, hits)) = fuzzy::score(q, a.label()) {
-                let item = Item {
-                    cmd: Cmd::Run(a),
-                    group: "Actions",
-                    label: a.label().into(),
-                    detail: self.keymap.hint(a),
-                    hits,
-                };
-                acts.push((s, item));
+        for (section, actions) in SECTIONS {
+            for &a in *actions {
+                if (a.scope() == Scope::Compose && !writing) || !self.offered(a) {
+                    continue;
+                }
+                if let Some((s, hits)) = fuzzy::score(q, a.label()) {
+                    let item = Item {
+                        cmd: Cmd::Run(a),
+                        group: if q.is_empty() { section } else { "Actions" },
+                        label: a.label().into(),
+                        detail: self.keymap.hint(a),
+                        hits,
+                    };
+                    acts.push((s, item));
+                }
             }
         }
         add(acts);
@@ -2644,6 +2634,34 @@ pub(crate) mod tests {
         type_text(&mut a, "studio inbox");
         press(&mut a, "enter");
         assert_eq!(a.store.folders[a.folder].account, Some(3));
+    }
+
+    #[test]
+    fn palette_sections() {
+        // Every action has one place, bar the palette itself.
+        for a in Action::ALL {
+            let places = SECTIONS.iter().flat_map(|(_, v)| v.iter()).filter(|&&b| b == a).count();
+            assert_eq!(places, usize::from(a != Action::Palette), "{a:?}");
+        }
+        let headings = |a: &App, q: &str| {
+            let mut v: Vec<&str> = a.palette_items(q).iter().map(|i| i.group).collect();
+            v.dedup();
+            v
+        };
+        let mut a = app();
+        let all = headings(&a, "");
+        assert_eq!(all[..7], ["Write", "Organise", "Read", "View", "Accounts", "PGP", "tuimail"]);
+        // Each heading comes once.
+        assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len());
+        // Typing ranks actions together, whatever their section.
+        let found = a.palette_items("key");
+        assert!(found.iter().filter(|i| i.group == "Actions").count() > 3);
+        assert_eq!(headings(&a, "key").iter().filter(|g| **g == "Actions").count(), 1);
+        assert!(matches!(a.palette_items("archive")[0].cmd, Cmd::Run(Action::Archive)));
+        // What the draft can do comes first while writing, and only then.
+        press(&mut a, "ctrl+n");
+        assert_eq!(headings(&a, "")[..2], ["This draft", "Write"]);
+        assert!(matches!(a.palette_items("")[0].cmd, Cmd::Run(Action::Send)));
     }
 
     #[test]

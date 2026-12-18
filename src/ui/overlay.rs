@@ -447,11 +447,16 @@ fn palette(
     g: &Glyphs,
     hits: &mut Vec<(Rect, usize)>,
 ) -> (Rect, Option<Position>) {
-    // Rows: items plus one heading per group change.
+    // Rows: items plus one heading per group change, and while browsing a
+    // blank line to set each group apart. Results stay close together.
+    let browsing = c.input.is_empty();
     let mut lines: Vec<(Option<&str>, Option<usize>)> = Vec::new();
     let mut last = "";
     for (i, it) in c.items.iter().enumerate() {
         if it.group != last {
+            if browsing && !lines.is_empty() {
+                lines.push((None, None));
+            }
             lines.push((Some(it.group), None));
             last = it.group;
         }

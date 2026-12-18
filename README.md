@@ -290,8 +290,9 @@ account: the status line says so, and **F5** starts it again.
 
 Everything uses Ctrl, so there are no modes. **Ctrl+K** opens the command
 palette, where you can run any action, jump to any folder, switch theme,
-open a link or attachment, or search all mail. **F1** lists every key, taken
-from your own bindings.
+open a link or attachment, or search all mail. Actions are grouped by what
+they're for; type and the best matches come first. **F1** lists every key,
+taken from your own bindings.
 
 - **↑ ↓ PgUp PgDn** move · **Tab** next pane · **Enter** opens (a draft opens for editing)
 - **Type** to filter the list · **Esc** clears the filter or goes back
