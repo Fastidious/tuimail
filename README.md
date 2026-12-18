@@ -57,9 +57,13 @@ password. It checks that it can both read and send with them, keeps the
 password in the system keychain (macOS Keychain, or the Secret Service on
 Linux: GNOME Keyring, KWallet) and adds the account to your config file.
 Gmail and iCloud need an app password, made in your account's security
-settings; the window says where. For any other server, give the IMAP
-server's name. The SMTP server is guessed from it (imap.example.com →
-smtp.example.com) unless you give one.
+settings; the window says where. For an address on a domain of its own, the
+window asks who hosts the mail: pick iCloud, Gmail (Google Workspace) or
+Outlook.com with **← →** and there are no servers to fill in. For iCloud with
+your own domain, the username is your @icloud.com address, which is the one
+Apple signs you in with. For any other server, give the IMAP server's name.
+The SMTP server is guessed from it (imap.example.com → smtp.example.com)
+unless you give one.
 
 **Outlook.com** (and Hotmail, Live, MSN) has no password to type: Enter
 opens Microsoft's sign-in page in your browser. Pick your account and allow
@@ -98,6 +102,11 @@ smtp = "smtp.example.com:587"       # 465 if left out
 smtp_security = "starttls"          # or "tls"; only for unusual ports
 username = "you"                    # if it isn't the address
 password_command = "pass show mail/work"   # instead of the keychain
+
+[[account]]
+address = "you@your-domain.com"     # iCloud with your own domain
+provider = "icloud"
+username = "you@icloud.com"
 
 [[account]]
 address = "you@outlook.com"         # signs in with Microsoft in the browser

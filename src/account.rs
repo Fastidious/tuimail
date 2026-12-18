@@ -83,8 +83,10 @@ impl Provider {
     /// Where to make an app password.
     pub fn password_help(self) -> &'static str {
         match self {
-            Provider::Gmail => "Make one at myaccount.google.com/apppasswords (needs 2-Step Verification).",
-            Provider::ICloud => "Make one at account.apple.com › Sign-In and Security › App-Specific Passwords.",
+            Provider::Gmail => "Make an app password at myaccount.google.com/apppasswords (needs 2-Step Verification).",
+            Provider::ICloud => {
+                "Make an app password at account.apple.com › Sign-In and Security › App-Specific Passwords."
+            }
             Provider::Outlook => "No password: you sign in with your Microsoft account, in the browser.",
             Provider::Imap => "The password your provider gives mail apps (an app password).",
         }

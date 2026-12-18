@@ -105,6 +105,32 @@ fn form_field(
     Position::new(x + cx - skip, y)
 }
 
+/// Who hosts the mail: every choice in a row, or just the picked one where
+/// they don't fit.
+fn service_field(buf: &mut Buffer, r: Rect, y: u16, f: &crate::addaccount::AccountForm, p: &Palette, g: &Glyphs) {
+    use crate::addaccount::{SERVICE, SERVICES};
+    let focused = f.field == SERVICE;
+    if focused {
+        paint::put(buf, r, r.x + 1, y, g.bar, fg(p.accent));
+    }
+    paint::put(buf, r, r.x + 3, y, "Mail is with", if focused { bold(p.accent) } else { fg(p.dim) });
+    let mut x = r.x + 18;
+    let room = r.right().saturating_sub(x + 2) as usize;
+    let all: usize = SERVICES.iter().map(|(_, name)| fmt::width(name) + 3).sum::<usize>() - 3;
+    for (service, name) in SERVICES {
+        let picked = service == f.service;
+        if !picked && all > room {
+            continue;
+        }
+        let style = if picked {
+            bold(if focused { p.accent } else { p.strong }).add_modifier(ratatui::style::Modifier::UNDERLINED)
+        } else {
+            fg(p.faint)
+        };
+        x = paint::put(buf, r, x, y, name, style) + 3;
+    }
+}
+
 fn account(
     buf: &mut Buffer,
     area: Rect,
@@ -112,8 +138,8 @@ fn account(
     p: &Palette,
     g: &Glyphs,
 ) -> (Rect, Option<Position>) {
-    use crate::addaccount::{ADDRESS, CODE, NAME, PASSWORD, SERVER, SMTP, USERNAME};
-    let fields = f.fields();
+    use crate::addaccount::{ADDRESS, CODE, NAME, PASSWORD, SERVER, SERVICE, SMTP, USERNAME};
+    let fields = f.shown();
     let microsoft = f.provider() == crate::account::Provider::Outlook;
     let width = 74u16.min(area.width.saturating_sub(4));
     let inner = width.saturating_sub(6);
@@ -136,6 +162,10 @@ fn account(
             help.extend(chars.chunks(inner.max(8) as usize).map(|c| (c.iter().collect(), fg(p.link))));
         }
     } else if !f.describe().is_empty() {
+        if f.icloud_domain() {
+            let say = "Apple signs you in with your @icloud.com address, not this one.";
+            help.extend(fmt::wrap(say, inner as usize).into_iter().map(|l| (l, fg(p.dim))));
+        }
         help.extend(fmt::wrap(f.provider().password_help(), inner as usize).into_iter().take(2).map(|l| (l, quiet)));
     }
     let about = f.describe();
@@ -150,7 +180,7 @@ fn account(
     let intro = if microsoft {
         "Outlook.com: you sign in with your Microsoft account."
     } else {
-        "Gmail, iCloud or any IMAP server, with an app password."
+        "Gmail, iCloud, Outlook.com or any IMAP server."
     };
     paint::put_fit(buf, r, r.x + 3, r.y + 1, intro, inner, fg(p.dim));
     let mut y = r.y + 3;
@@ -158,11 +188,17 @@ fn account(
     let mask = if g.set == crate::glyphs::IconSet::Ascii { "*" } else { "•" };
     let smtp_hint = format!("{}  (host:587 for STARTTLS)", f.smtp_guess());
     for &i in &fields {
+        if i == SERVICE {
+            service_field(buf, r, y, f, p, g);
+            y += 1;
+            continue;
+        }
         let (label, placeholder, m) = match i {
             NAME => ("Your name", "as people see it when you write", None),
             ADDRESS => ("Email address", "you@example.com", None),
             SERVER => ("IMAP server", "imap.example.com  (host:143 for STARTTLS)", None),
             SMTP => ("SMTP server", smtp_hint.as_str(), None),
+            USERNAME if f.icloud_domain() => ("Username", "your @icloud.com address", None),
             USERNAME => ("Username", "the same as the address", None),
             PASSWORD => ("App password", "kept in the system keychain", Some(mask)),
             CODE => ("Page address", "https://localhost/?code=…", None),
@@ -219,6 +255,9 @@ fn account(
         (None, None, Some(_)) => {
             let hint = "Enter sign in · Ctrl+O opens the page again · Esc cancel";
             paint::put_fit(buf, r, r.x + 3, foot, hint, inner, fg(p.faint));
+        }
+        (None, None, None) if f.field == SERVICE => {
+            paint::put_fit(buf, r, r.x + 3, foot, "← → choose · Enter next · Esc cancel", inner, fg(p.faint));
         }
         (None, None, None) if microsoft => {
             paint::put_fit(buf, r, r.x + 3, foot, "Enter sign in with Microsoft · Esc cancel", inner, fg(p.faint));

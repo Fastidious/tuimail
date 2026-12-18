@@ -22,13 +22,28 @@ pub const USERNAME: usize = 4;
 pub const PASSWORD: usize = 5;
 /// The address the browser ended on, after signing in with Microsoft.
 pub const CODE: usize = 6;
+/// Who hosts the mail, for an address whose domain doesn't say.
+pub const SERVICE: usize = 7;
+
+/// What SERVICE offers, in order.
+pub const SERVICES: [(Provider, &str); 4] = [
+    (Provider::Imap, "Another server"),
+    (Provider::ICloud, "iCloud"),
+    (Provider::Gmail, "Gmail"),
+    (Provider::Outlook, "Outlook.com"),
+];
 
 /// What a check found: for a Microsoft sign-in, its tokens.
 type Checked = Result<Option<oauth::Tokens>, String>;
 
 pub struct AccountForm {
-    pub inputs: [LineInput; 7],
+    pub inputs: [LineInput; 8],
     pub field: usize,
+    /// The service picked for an address on a domain of its own.
+    pub service: Provider,
+    /// The address has been typed: what it needs can show. Until then the
+    /// window doesn't change under someone halfway through a domain.
+    settled: bool,
     pub error: Option<String>,
     pub checking: Option<(Receiver<Checked>, Instant)>,
     /// Outlook.com: the sign-in under way in the browser, and since when.
@@ -42,6 +57,8 @@ impl AccountForm {
         AccountForm {
             inputs: Default::default(),
             field: NAME,
+            service: Provider::Imap,
+            settled: false,
             error: None,
             checking: None,
             signin: None,
@@ -57,6 +74,12 @@ impl AccountForm {
         if a.username != a.address {
             f.inputs[USERNAME].insert_str(&a.username);
         }
+        if a.provider == Provider::Imap {
+            f.inputs[SERVER].insert_str(&format!("{}:{}", a.host, a.port));
+            f.inputs[SMTP].insert_str(&format!("{}:{}", a.smtp_host, a.smtp_port));
+        }
+        f.service = a.provider;
+        f.settled = true;
         f.field = if a.provider == Provider::Outlook { ADDRESS } else { PASSWORD };
         f
     }
@@ -70,18 +93,62 @@ impl AccountForm {
         self.inputs[ADDRESS].text().trim().to_string()
     }
 
-    pub fn provider(&self) -> Provider {
-        Provider::detect(&self.address())
+    /// The provider the address itself gives away.
+    fn known(&self) -> Option<Provider> {
+        Some(Provider::detect(&self.address())).filter(|p| *p != Provider::Imap)
     }
 
-    /// The fields that apply: the servers only for providers we don't know.
+    pub fn provider(&self) -> Provider {
+        self.known().unwrap_or(self.service)
+    }
+
+    fn has_domain(&self) -> bool {
+        self.address().split_once('@').is_some_and(|(_, domain)| !domain.is_empty())
+    }
+
+    /// iCloud with a domain of your own: Apple signs you in with your
+    /// @icloud.com address, not this one.
+    pub fn icloud_domain(&self) -> bool {
+        self.known().is_none() && self.service == Provider::ICloud
+    }
+
+    /// The fields that apply: who hosts the mail only when the address
+    /// doesn't say, and the servers only for providers we don't know.
     pub fn fields(&self) -> Vec<usize> {
-        match self.provider() {
-            Provider::Imap => vec![NAME, ADDRESS, SERVER, SMTP, USERNAME, PASSWORD],
-            Provider::Outlook if self.pasting() => vec![NAME, ADDRESS, CODE],
-            Provider::Outlook => vec![NAME, ADDRESS],
-            _ => vec![NAME, ADDRESS, USERNAME, PASSWORD],
+        let mut v = vec![NAME, ADDRESS];
+        if !self.has_domain() {
+            v.push(PASSWORD);
+            return v;
         }
+        if self.known().is_none() {
+            v.push(SERVICE);
+        }
+        match self.provider() {
+            Provider::Imap => v.extend([SERVER, SMTP, USERNAME, PASSWORD]),
+            Provider::Outlook if self.pasting() => v.push(CODE),
+            Provider::Outlook => {}
+            Provider::Gmail | Provider::ICloud => v.extend([USERNAME, PASSWORD]),
+        }
+        v
+    }
+
+    /// Still typing an address we can't place yet.
+    fn unplaced(&self) -> bool {
+        !self.settled && self.has_domain() && self.known().is_none()
+    }
+
+    /// The fields to draw.
+    pub fn shown(&self) -> Vec<usize> {
+        if self.unplaced() { vec![NAME, ADDRESS, PASSWORD] } else { self.fields() }
+    }
+
+    fn pick_service(&mut self, dir: isize) {
+        let n = SERVICES.len() as isize;
+        let at = SERVICES.iter().position(|(p, _)| *p == self.service).unwrap_or(0) as isize;
+        self.service = SERVICES[(at + dir).rem_euclid(n) as usize].0;
+        self.error = None;
+        self.signin = None;
+        self.no_browser = false;
     }
 
     /// What the sending server will be if you leave it blank.
@@ -94,6 +161,7 @@ impl AccountForm {
     }
 
     fn step(&mut self, dir: isize) {
+        self.settled |= self.field == ADDRESS && self.has_domain();
         let f = self.fields();
         let at = f.iter().position(|x| *x == self.field).unwrap_or(0) as isize;
         self.field = f[(at + dir).clamp(0, f.len() as isize - 1) as usize];
@@ -119,6 +187,9 @@ impl AccountForm {
 
     /// The server line shown under the fields.
     pub fn describe(&self) -> String {
+        if self.unplaced() {
+            return String::new();
+        }
         let p = self.provider();
         match Account::from_config(&self.config()) {
             Ok(a) => format!(
@@ -193,6 +264,9 @@ impl App {
                     f.step(1);
                 }
             }
+            KeyCode::Left if f.field == SERVICE => f.pick_service(-1),
+            KeyCode::Right | KeyCode::Char(' ') if f.field == SERVICE => f.pick_service(1),
+            _ if f.field == SERVICE => {}
             _ => {
                 let field = f.field;
                 if f.inputs[field].handle(ev) == Outcome::Edited {
@@ -211,7 +285,9 @@ impl App {
     }
 
     pub fn paste_account(&mut self, text: &str) {
-        if let Some(Overlay::Account(f)) = self.overlay.as_mut() {
+        if let Some(Overlay::Account(f)) = self.overlay.as_mut()
+            && f.field != SERVICE
+        {
             let field = f.field;
             f.inputs[field].insert_str(text.trim());
             f.error = None;
@@ -220,6 +296,7 @@ impl App {
 
     fn submit_account(&mut self) {
         let Some(Overlay::Account(f)) = self.overlay.as_mut() else { return };
+        f.settled |= f.has_domain();
         let cfg = f.config();
         let password = f.inputs[PASSWORD].text();
         // An account that's already here gets its password replaced, with
@@ -233,8 +310,10 @@ impl App {
         }
         let problem = if !cfg.address.contains('@') {
             Some((ADDRESS, "Type the full email address".to_string()))
-        } else if f.provider() == Provider::Imap && f.inputs[SERVER].is_empty() {
+        } else if existing.is_none() && f.provider() == Provider::Imap && f.inputs[SERVER].is_empty() {
             Some((SERVER, "Which server? e.g. imap.example.com".to_string()))
+        } else if existing.is_none() && f.icloud_domain() && !f.inputs[USERNAME].text().contains('@') {
+            Some((USERNAME, "Your @icloud.com address: Apple signs you in with that one".to_string()))
         } else if password.is_empty() {
             Some((PASSWORD, "The app password, please".to_string()))
         } else {
@@ -461,5 +540,90 @@ impl App {
         live.start_with(i, secret);
         self.rebuild();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(address: &str) -> AccountForm {
+        let mut f = AccountForm::new();
+        f.inputs[ADDRESS].set(address);
+        f
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.key_account(&KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn shown(app: &App) -> &AccountForm {
+        match &app.overlay {
+            Some(Overlay::Account(f)) => f,
+            _ => panic!("the window is open"),
+        }
+    }
+
+    #[test]
+    fn servers_are_asked_for_only_when_needed() {
+        assert_eq!(form("").shown(), [NAME, ADDRESS, PASSWORD], "nothing typed, nothing assumed");
+        assert_eq!(form("ann@icloud.com").shown(), [NAME, ADDRESS, USERNAME, PASSWORD]);
+        assert_eq!(form("ann@outlook.com").shown(), [NAME, ADDRESS]);
+        // Halfway through typing, the window holds still.
+        let mut f = form("ann@exam");
+        assert_eq!(f.shown(), [NAME, ADDRESS, PASSWORD]);
+        assert_eq!(f.describe(), "");
+        f.field = ADDRESS;
+        f.step(1);
+        assert_eq!(f.field, SERVICE, "then it asks who hosts the mail");
+        assert_eq!(f.shown(), [NAME, ADDRESS, SERVICE, SERVER, SMTP, USERNAME, PASSWORD]);
+    }
+
+    #[test]
+    fn icloud_with_your_own_domain() {
+        let mut app = crate::app::tests::app();
+        app.open_add_account();
+        press(&mut app, KeyCode::Enter);
+        for c in "ann@example.org".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(shown(&app).field, SERVICE);
+        press(&mut app, KeyCode::Char('x')); // not a text field
+        press(&mut app, KeyCode::Right);
+        let f = shown(&app);
+        assert_eq!(f.provider(), Provider::ICloud);
+        assert_eq!(f.shown(), [NAME, ADDRESS, SERVICE, USERNAME, PASSWORD], "no servers to fill in");
+        assert!(f.describe().contains("imap.mail.me.com"), "{}", f.describe());
+
+        // Apple wants the @icloud.com address, so it's asked for.
+        app.submit_account();
+        assert_eq!(shown(&app).field, USERNAME);
+        assert!(shown(&app).error.as_deref().unwrap().contains("@icloud.com"));
+        assert!(shown(&app).checking.is_none());
+        for c in "ann@icloud.com".chars() {
+            press(&mut app, KeyCode::Char(c));
+        }
+        let a = Account::from_config(&shown(&app).config()).unwrap();
+        assert_eq!((a.address.as_str(), a.username.as_str()), ("ann@example.org", "ann@icloud.com"));
+        assert_eq!((a.provider, a.host.as_str(), a.smtp_port), (Provider::ICloud, "imap.mail.me.com", 587));
+        // The password next, not the check.
+        app.submit_account();
+        assert_eq!(shown(&app).field, PASSWORD);
+    }
+
+    #[test]
+    fn signing_in_again_keeps_the_service() {
+        let cfg = AccountConfig {
+            address: "ann@example.org".into(),
+            imap: Some("mail.example.org:143".into()),
+            ..Default::default()
+        };
+        let f = AccountForm::for_account(&Account::from_config(&cfg).unwrap());
+        assert_eq!(f.inputs[SERVER].text(), "mail.example.org:143");
+        assert_eq!(f.field, PASSWORD);
+        let cfg = AccountConfig { provider: Some("icloud".into()), imap: None, ..cfg };
+        let f = AccountForm::for_account(&Account::from_config(&cfg).unwrap());
+        assert_eq!(f.provider(), Provider::ICloud);
     }
 }

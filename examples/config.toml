@@ -84,6 +84,11 @@ notifications = "on"
 # ca_file = "~/certs/my-ca.pem"       # trust your own certificate authority
 #
 # [[account]]
+# address = "you@your-domain.com"     # iCloud with your own domain
+# provider = "icloud"
+# username = "you@icloud.com"         # what Apple signs you in with
+#
+# [[account]]
 # address = "you@outlook.com"         # Outlook.com signs in with Microsoft in the browser
 # client_id = "…"                     # your own app registration, instead of Thunderbird's
 
