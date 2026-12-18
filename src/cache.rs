@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS synced (
     account TEXT PRIMARY KEY,
     at      INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS signed (
+    message_id TEXT PRIMARY KEY
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS search USING fts5 (
     subject, people, body,
     content = '', contentless_delete = 1,
@@ -570,6 +573,10 @@ impl Cache {
         for id in &ids {
             tx.execute("DELETE FROM search WHERE rowid = ?1", [id])?;
         }
+        tx.execute(
+            "DELETE FROM signed WHERE message_id IN (SELECT message_id FROM messages WHERE account = ?1)",
+            [account],
+        )?;
         tx.execute("DELETE FROM messages WHERE account = ?1", [account])?;
         tx.execute("DELETE FROM folders WHERE account = ?1", [account])?;
         tx.execute("DELETE FROM synced WHERE account = ?1", [account])?;
@@ -587,6 +594,20 @@ impl Cache {
             "INSERT INTO synced (account, at) VALUES (?1, ?2) ON CONFLICT (account) DO UPDATE SET at = excluded.at",
             rusqlite::params![account, at],
         );
+    }
+
+    /// Whether a draft is one to sign when it goes.
+    pub fn signed(&self, message_id: &str) -> bool {
+        self.conn.query_row("SELECT 1 FROM signed WHERE message_id = ?1", [message_id], |_| Ok(())).is_ok()
+    }
+
+    pub fn set_signed(&self, message_id: &str, sign: bool) {
+        let sql = if sign {
+            "INSERT OR IGNORE INTO signed (message_id) VALUES (?1)"
+        } else {
+            "DELETE FROM signed WHERE message_id = ?1"
+        };
+        let _ = self.conn.execute(sql, [message_id]);
     }
 
     /// Forget a mailbox's messages (its UIDVALIDITY changed, or it's gone).

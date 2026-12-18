@@ -196,7 +196,7 @@ impl Action {
             Action::Star => "Star",
             Action::ToggleRead => "Read or unread",
             Action::OpenHtml => "Open HTML in browser",
-            Action::ToggleHtml => "Text or HTML",
+            Action::ToggleHtml => "Show mail as text or HTML",
             Action::FullHeader => "Full header or short",
             Action::PlainText => "Plain text only, or with HTML",
             Action::HtmlDefault => "New mail: plain text only, or with HTML",

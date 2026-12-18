@@ -7,7 +7,7 @@ use ratatui::{
 };
 
 use super::{bold, chrome, fg, fmt, frame, italic, paint, paint_sel, put_hits, surface};
-use crate::app::{App, Files, Overlay, Palette as Commands, PickKind, Picker};
+use crate::app::{App, Cmd, Files, Overlay, Palette as Commands, PickKind, Picker};
 use crate::editor::LineInput;
 use crate::glyphs::Glyphs;
 use crate::theme::Palette;
@@ -28,7 +28,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
             app.help_pages = pages;
             (r, None)
         }
-        Overlay::Palette(c) => palette(buf, area, c, p, g, &mut hits),
+        Overlay::Palette(c) => palette(buf, area, c, app, p, g, &mut hits),
         Overlay::Pick(k) => picker(buf, area, k, app, p, g, &mut hits),
         Overlay::Files(f) => files(buf, area, f, p, g, &mut hits),
         Overlay::Account(f) => account(buf, area, f, p, g),
@@ -443,6 +443,7 @@ fn palette(
     buf: &mut Buffer,
     area: Rect,
     c: &Commands,
+    app: &App,
     p: &Palette,
     g: &Glyphs,
     hits: &mut Vec<(Rect, usize)>,
@@ -480,6 +481,9 @@ fn palette(
     if lines.is_empty() {
         paint::put(buf, list, list.x + 3, list.y, "Nothing matches.", italic(p.faint));
     }
+    // What's in effect lines up in a column of its own, left of the keys.
+    let keys_w = c.items.iter().filter(|i| matches!(i.cmd, Cmd::Run(_))).map(|i| fmt::width(&i.detail)).max();
+    let state_right = list.right().saturating_sub(2 + keys_w.map_or(0, |w| w.min(24) as u16 + 3));
     for (row, (head, item)) in lines.iter().enumerate().skip(off).take(list.height as usize) {
         let y = list.y + (row - off) as u16;
         if let Some(h) = head {
@@ -498,6 +502,20 @@ fn palette(
         } else {
             let style = if selected { fg(p.dim) } else { fg(p.faint) };
             paint::put_right(buf, list, list.right().saturating_sub(2), y, &fmt::fit(&it.detail, 24), style)
+        };
+        let state = match it.cmd {
+            Cmd::Run(a) => app.in_effect(a),
+            _ => None,
+        };
+        let dx = match state {
+            Some(now) => {
+                // Out of the column, up against the key, if the label needs it.
+                let need = list.x + 5 + (fmt::width(&it.label) + fmt::width(now)) as u16;
+                let close = if it.detail.is_empty() { dx } else { dx.saturating_sub(2) };
+                let right = if need <= state_right { state_right } else { close };
+                paint::put_right(buf, list, right, y, now, fg(p.accent))
+            }
+            None => dx,
         };
         let base = if selected { bold(p.strong) } else { fg(p.fg) };
         put_hits(buf, list, list.x + 3, y, &it.label, dx.saturating_sub(list.x + 5), &it.hits, base, bold(p.accent));

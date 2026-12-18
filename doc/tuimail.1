@@ -65,7 +65,8 @@ Say which version this is.
 Every action is also in the command palette, by name.
 .TP
 .B Ctrl+K
-The command palette: actions, folders, themes, and search.
+The command palette: actions, folders, themes, and search. Actions that
+switch something say what is in effect now.
 .TP
 .B F1
 Every key, page by page.
@@ -87,6 +88,9 @@ Undo what you just did, sending included.
 .TP
 .B Ctrl+T
 Threads on and off.
+.TP
+.B Ctrl+V
+Text or HTML, for all mail that has both.
 .TP
 .B Ctrl+B
 The full header (every recipient, label and attachment) or the short one,
@@ -143,7 +147,8 @@ Settings include
 .BR reply ,
 .B send_delay
 (seconds a sent message can still be taken back, 10 by default),
-.BR prefer_html ,
+.B prefer_html
+(true opens mail that has both text and HTML as HTML),
 .BR images ,
 .BR remote_images ,
 .BR autocrypt ,
@@ -161,7 +166,8 @@ and one
 table per account.
 .PP
 What is changed in the app (theme, icons, colour depth, threads, the full
-header, the folders panel, the panes' sizes) is written back into the file,
+header, the folders panel, text or HTML, the panes' sizes) is written
+back into the file,
 so tuimail opens as it was left; the rest of the file stays as it was.
 .PP
 Passwords are app passwords, kept in the system keychain (Keychain on

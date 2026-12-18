@@ -230,6 +230,8 @@ impl App {
         live.queue.push(Queued { item, msg: id, flight: false });
         self.store.messages.push(msg);
         let Some(compose) = self.compose.take() else { return };
+        // So it's signed again if it comes back from the Outbox to be edited.
+        self.remember_signing(compose.message_id.clone(), compose.sign);
         self.undo.push(Undo::Queued { id: item_id, compose });
         self.refresh_folders();
         self.rebuild();

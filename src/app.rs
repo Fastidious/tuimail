@@ -356,7 +356,7 @@ pub struct App {
     /// Choices not yet written back, and when to write them: a moment
     /// after the last, so a run of F2 presses is one write.
     pub(crate) unsaved: std::collections::BTreeSet<&'static str>,
-    pub(crate) save_at: Option<Instant>,
+    pub(crate) save_due: bool,
     /// Set each frame: the folders panel is the narrow rail of dots.
     pub rail: bool,
     pub sidebar_w: u16,
@@ -375,8 +375,6 @@ pub struct App {
     pub live: Option<crate::live::Live>,
     /// Something to do once a message's text has arrived.
     pub after_body: Option<(usize, crate::live::Then)>,
-    /// Messages shown the other way round from `prefer_html`.
-    pub flipped: std::collections::HashSet<usize>,
     /// Messages whose pictures from the web you asked to see.
     pub web_ok: std::collections::HashSet<usize>,
     pub pictures: crate::pictures::Pictures,
@@ -465,7 +463,7 @@ impl App {
             full_header: false,
             remember: false,
             unsaved: Default::default(),
-            save_at: None,
+            save_due: false,
             rail: false,
             sidebar_w: 26,
             list_pct: 45,
@@ -480,7 +478,6 @@ impl App {
             quit: false,
             live,
             after_body: None,
-            flipped: Default::default(),
             web_ok: Default::default(),
             pictures: Default::default(),
             html_docs: Default::default(),
@@ -494,10 +491,12 @@ impl App {
         &THEMES[self.theme % THEMES.len()]
     }
 
-    /// Note a choice to write back into the config file shortly.
+    /// Note a choice to write back into the config file. The next tick
+    /// does, which comes before the next frame: a choice you can see is one
+    /// that's kept, even if the terminal's window closes right after.
     fn chose(&mut self, key: &'static str) {
         self.unsaved.insert(key);
-        self.save_at = Some(Instant::now() + Duration::from_secs(1));
+        self.save_due = true;
     }
 
     /// Write the choices made since the last time into the config file,
@@ -505,13 +504,17 @@ impl App {
     /// here is written: a colour depth found out from this terminal, or a
     /// flag given for one run, stays out of it.
     pub fn save_choices(&mut self) -> Result<(), String> {
-        self.save_at = None;
+        self.save_due = false;
         let keys = std::mem::take(&mut self.unsaved);
         if keys.is_empty() || !self.remember || STAY_INSIDE.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
-        let settings = self.choices(&keys);
-        crate::config::remember(&settings)
+        let kept = crate::config::remember(&self.choices(&keys));
+        if kept.is_err() {
+            // Tried again with the next choice, and on quitting.
+            self.unsaved.extend(keys);
+        }
+        kept
     }
 
     /// The config file's name and value for each choice.
@@ -529,6 +532,7 @@ impl App {
                     "threaded" => Flag(self.view == View::Threaded),
                     "full_header" => Flag(self.full_header),
                     "send_html" => Flag(self.settings.send_html),
+                    "prefer_html" => Flag(self.settings.prefer_html),
                     "folders" => Flag(self.sidebar_visible),
                     "folders_width" => Number(self.sidebar_w.into()),
                     "list_height" => Number(self.list_pct.into()),
@@ -837,7 +841,7 @@ impl App {
     // ── time ─────────────────────────────────────────────────────────────
 
     pub fn tick(&mut self) {
-        if self.save_at.is_some_and(|t| Instant::now() >= t)
+        if self.save_due
             && let Err(e) = self.save_choices()
         {
             self.warn(format!("Couldn't remember that for next time: {e}"));
@@ -1176,6 +1180,50 @@ impl App {
         }
     }
 
+    /// What's in effect now for an action that switches something, for the
+    /// palette to show beside it. None for actions that just do something.
+    pub fn in_effect(&self, a: Action) -> Option<&'static str> {
+        let on = |b: bool| if b { "on" } else { "off" };
+        let parts = |html: bool| if html { "with HTML" } else { "text only" };
+        let draft = self.compose.as_deref();
+        Some(match a {
+            Action::PlainText => parts(draft?.html),
+            Action::Preview => on(draft?.preview),
+            Action::Encrypt => on(draft?.encrypt),
+            // Encrypted mail is always signed.
+            Action::SignOnly => on(draft?.sign || draft?.encrypt),
+            Action::HtmlDefault => parts(self.settings.send_html),
+            Action::ToggleHtml if self.settings.prefer_html => "HTML",
+            Action::ToggleHtml => "text",
+            Action::Star | Action::ToggleRead => {
+                let id = self.sel.filter(|&id| !self.is_queued(id))?;
+                let ids = if self.marked.is_empty() { vec![id] } else { self.targets() };
+                let is = |&i: &usize| {
+                    let m = &self.store.messages[i];
+                    if a == Action::Star { m.flagged } else { m.unread }
+                };
+                match (a, ids.iter().all(is), ids.iter().any(is)) {
+                    (Action::Star, true, _) => "starred",
+                    (Action::Star, _, true) => "some starred",
+                    (Action::Star, ..) => "not starred",
+                    (_, true, _) => "unread",
+                    (_, _, true) => "some unread",
+                    _ => "read",
+                }
+            }
+            Action::FullHeader if self.full_header => "full",
+            Action::FullHeader => "short",
+            Action::ToggleThreads if self.view == View::Threaded => "threaded",
+            Action::ToggleThreads => "flat",
+            Action::ToggleSidebar if self.sidebar_visible => "shown",
+            Action::ToggleSidebar => "hidden",
+            Action::NextTheme => self.theme().name,
+            Action::NextIcons => self.icons.label(),
+            Action::NextDepth => self.depth.label(),
+            _ => return None,
+        })
+    }
+
     fn mark_all_read(&mut self) {
         let ids: Vec<usize> = self.msg_ids().into_iter().filter(|&i| self.store.messages[i].unread).collect();
         match ids.len() {
@@ -1306,6 +1354,8 @@ impl App {
         c.draft_id = Some(id);
         c.dirty = false;
         c.saved_at = Some(Instant::now());
+        let (mid, sign) = (c.message_id.clone(), c.sign);
+        self.remember_signing(mid, sign);
     }
 
     fn close_compose(&mut self) {
@@ -1770,9 +1820,7 @@ impl App {
 
     /// Whether the reader shows this message's HTML.
     pub fn shows_html(&self, m: &Message) -> bool {
-        let flipped = self.flipped.contains(&m.id);
-        let want = if m.html { !flipped } else { self.settings.prefer_html != flipped };
-        want && m.html_body.as_deref().is_some_and(|h| !h.trim().is_empty())
+        (m.html || self.settings.prefer_html) && m.html_body.as_deref().is_some_and(|h| !h.trim().is_empty())
     }
 
     /// The message's HTML, read once.
@@ -1796,23 +1844,25 @@ impl App {
         Some(d)
     }
 
+    /// Mail that has both opens as its text or its HTML: one choice, for
+    /// all of it. Mail with only one of them shows what it has.
     fn toggle_html(&mut self) {
-        let Some(id) = self.sel else { return };
-        let m = &self.store.messages[id];
-        if m.html_body.as_deref().is_none_or(|h| h.trim().is_empty()) {
-            self.toast(if m.html && m.body_state != crate::data::BodyState::Ready {
-                "The HTML isn't here yet"
-            } else {
-                "This message is plain text"
-            });
-            return;
-        }
-        if !self.flipped.remove(&id) {
-            self.flipped.insert(id);
-        }
+        let html = !self.settings.prefer_html;
+        self.settings.prefer_html = html;
+        self.chose("prefer_html");
         self.reader_scroll = 0;
-        let now = if self.shows_html(&self.store.messages[id]) { "Showing the HTML" } else { "Showing the text" };
-        self.toast(now);
+        let only = self.sel.is_some_and(|id| {
+            // Sealed mail goes by what it said inside, as the reader does.
+            let opened = self.unsealed(id);
+            let m = opened.as_ref().unwrap_or(&self.store.messages[id]);
+            m.body_state == crate::data::BodyState::Ready && self.shows_html(m) != html
+        });
+        self.toast(match (html, only) {
+            (true, false) => "Showing HTML, in all mail that has it",
+            (true, true) => "Showing HTML, in all mail that has it · this message is only text",
+            (false, false) => "Showing text, in all mail that has it",
+            (false, true) => "Showing text, in all mail that has it · this message is only HTML",
+        });
     }
 
     fn load_pictures(&mut self) {
@@ -2158,6 +2208,7 @@ impl App {
             self.carry_sealed_parts(&mut c, id);
         }
         c.encrypt = sealed || self.crypt.private.contains(&id);
+        c.sign = self.to_be_signed(&c.message_id);
         self.open_compose(c);
     }
 

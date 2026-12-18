@@ -427,6 +427,113 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_palette_says_whats_in_effect() {
+        use crate::app::{Cmd, View};
+        use crate::keys::Action;
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        // The palette's row for an action, as drawn at a width.
+        let row = |a: &mut App, w: u16, act: Action| {
+            a.execute(Cmd::Run(Action::Palette));
+            for c in act.label().chars().filter(|c| c.is_alphabetic() || *c == ' ') {
+                a.on_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Char(c)));
+            }
+            let screen = render_text(a, w, 40);
+            a.overlay = None;
+            let start: String = act.label().chars().take(8).collect();
+            // Not the status line, nor the offer to search mail for it.
+            let of_palette = |l: &&str| l.contains(['│', '|']) && l.contains(&start) && !l.contains("Search all");
+            screen.lines().rfind(of_palette).unwrap_or_default().to_string()
+        };
+        // Each switch says one thing, then the other once it's run.
+        for (act, before, after) in [
+            (Action::HtmlDefault, "with HTML", "text only"),
+            (Action::ToggleHtml, "text", "HTML"),
+            (Action::FullHeader, "short", "full"),
+            (Action::ToggleThreads, "flat", "threaded"),
+            (Action::ToggleSidebar, "shown", "hidden"),
+            (Action::NextTheme, "Lantern", "Paper"),
+            (Action::NextIcons, "unicode", "ascii"),
+            (Action::NextDepth, "truecolor", "256 colours"),
+        ] {
+            assert_eq!(a.in_effect(act), Some(before), "{act:?}");
+            a.execute(Cmd::Run(act));
+            assert_eq!(a.in_effect(act), Some(after), "{act:?}");
+            for w in [64, 80, 140] {
+                let line = row(&mut a, w, act);
+                // Past the label, which may name both.
+                let rest = line.split_once(act.label()).map_or(line.as_str(), |(_, rest)| rest);
+                let said = rest.find(after).unwrap_or_else(|| panic!("{act:?} at {w}: {line}"));
+                let key = a.keymap.hint(act);
+                assert!(key.is_empty() || rest.rfind(&key).is_some_and(|k| k > said), "{act:?} at {w}: {line}");
+            }
+        }
+        // The message at hand, and the ones picked.
+        a.view = View::Flat;
+        let ids = a.msg_ids();
+        let (one, two) = (ids[0], ids[1]);
+        a.sel = Some(one);
+        for (id, on) in [(one, true), (two, false)] {
+            a.store.messages[id].flagged = on;
+            a.store.messages[id].unread = on;
+        }
+        assert_eq!((a.in_effect(Action::Star), a.in_effect(Action::ToggleRead)), (Some("starred"), Some("unread")));
+        a.marked.extend([one, two]);
+        let some = (Some("some starred"), Some("some unread"));
+        assert_eq!((a.in_effect(Action::Star), a.in_effect(Action::ToggleRead)), some);
+        a.marked.clear();
+        a.sel = Some(two);
+        assert_eq!((a.in_effect(Action::Star), a.in_effect(Action::ToggleRead)), (Some("not starred"), Some("read")));
+        // The draft's own switches are there only while writing.
+        assert_eq!(a.in_effect(Action::PlainText), None);
+        a.execute(Cmd::Run(Action::New));
+        assert_eq!(a.in_effect(Action::PlainText), Some("text only"));
+        a.execute(Cmd::Run(Action::PlainText));
+        assert_eq!(a.in_effect(Action::PlainText), Some("with HTML"));
+        assert_eq!((a.in_effect(Action::Encrypt), a.in_effect(Action::SignOnly)), (Some("off"), Some("off")));
+        a.compose.as_mut().unwrap().encrypt = true;
+        assert_eq!((a.in_effect(Action::Encrypt), a.in_effect(Action::SignOnly)), (Some("on"), Some("on")));
+        // What only does something has nothing to say.
+        assert_eq!((a.in_effect(Action::Archive), a.in_effect(Action::New)), (None, None));
+    }
+
+    #[test]
+    fn text_or_html_is_one_choice_for_all_mail() {
+        use crate::app::Cmd;
+        use crate::config::Setting;
+        use crate::keys::Action;
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        let ids = a.msg_ids();
+        let (one, two, only_html, only_text) = (ids[0], ids[1], ids[2], ids[3]);
+        for (id, html, body) in
+            [(one, false, true), (two, false, true), (only_html, true, true), (only_text, false, false)]
+        {
+            let m = &mut a.store.messages[id];
+            (m.html, m.html_body) = (html, body.then(|| "<p>Hello</p>".into()));
+        }
+        let shows = |a: &App| [one, two, only_html, only_text].map(|id| a.shows_html(&a.store.messages[id]));
+        let said = |a: &App| a.toast.as_ref().unwrap().0.clone();
+        assert_eq!(shows(&a), [false, false, true, false]);
+        // Switched on one message, every other that has both goes with it.
+        a.sel = Some(one);
+        a.execute(Cmd::Run(Action::ToggleHtml));
+        assert_eq!(shows(&a), [true, true, true, false]);
+        assert_eq!(said(&a), "Showing HTML, in all mail that has it");
+        assert!(matches!(a.choices(&a.unsaved)[..], [("prefer_html", Setting::Flag(true))]));
+        // It's written by the very next tick, not some time later.
+        a.tick();
+        assert!(a.unsaved.is_empty() && !a.save_due);
+        // Mail with only one of them shows that, and says why nothing moved.
+        a.sel = Some(only_html);
+        a.execute(Cmd::Run(Action::ToggleHtml));
+        assert_eq!(shows(&a), [false, false, true, false]);
+        assert!(said(&a).ends_with("this message is only HTML"));
+        a.sel = Some(only_text);
+        a.execute(Cmd::Run(Action::ToggleHtml));
+        assert_eq!(shows(&a), [true, true, true, false]);
+        assert!(said(&a).ends_with("this message is only text"));
+    }
+
+    #[test]
     fn what_you_pick_is_kept_for_next_time() {
         use crate::app::{Cmd, Divider};
         use crate::config::Setting;
@@ -467,7 +574,7 @@ pub(crate) mod tests {
         assert_eq!(crate::theme::index_of(&crate::theme::THEMES[5].config_name()), Some(5));
         // Tests never write the real file; the list is spent all the same.
         assert_eq!(a.save_choices(), Ok(()));
-        assert!(a.unsaved.is_empty() && a.save_at.is_none());
+        assert!(a.unsaved.is_empty() && !a.save_due);
     }
 
     #[test]

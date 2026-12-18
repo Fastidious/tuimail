@@ -52,6 +52,8 @@ pub struct Crypt {
     /// Messages written here to go encrypted (drafts, the Outbox): their
     /// text in memory is what you wrote, but copies elsewhere are sealed.
     pub private: std::collections::HashSet<usize>,
+    /// Drafts to sign when they go, by Message-ID.
+    pub signed: std::collections::HashSet<String>,
 }
 
 impl Default for Crypt {
@@ -105,6 +107,7 @@ impl Crypt {
             lookup: None,
             demo_raw: HashMap::new(),
             private: Default::default(),
+            signed: Default::default(),
         }
     }
 
@@ -845,6 +848,8 @@ impl App {
         if let Some(c) = self.compose.as_deref_mut() {
             c.encrypt = !c.encrypt;
             c.warning = None;
+            c.dirty = true;
+            c.last_edit = std::time::Instant::now();
             let on = c.encrypt;
             self.toast(if on { "Encrypted · and signed" } else { "Not encrypted" });
         }
@@ -858,9 +863,31 @@ impl App {
         }
         if let Some(c) = self.compose.as_deref_mut() {
             c.sign = !c.sign;
+            c.dirty = true;
+            c.last_edit = std::time::Instant::now();
             let on = c.sign;
             self.toast(if on { "Signed" } else { "Not signed" });
         }
+    }
+
+    /// Keep whether a draft is to be signed: nothing in the draft itself
+    /// says so until it goes.
+    pub fn remember_signing(&mut self, message_id: String, sign: bool) {
+        let known = self.to_be_signed(&message_id);
+        if known != sign
+            && let Some(live) = self.live.as_ref()
+        {
+            live.cache.set_signed(&message_id, sign);
+        }
+        if sign {
+            self.crypt.signed.insert(message_id);
+        } else {
+            self.crypt.signed.remove(&message_id);
+        }
+    }
+
+    pub fn to_be_signed(&self, message_id: &str) -> bool {
+        self.crypt.signed.contains(message_id) || self.live.as_ref().is_some_and(|l| l.cache.signed(message_id))
     }
 
     /// Who's missing a key, for an encrypted message.
@@ -1134,6 +1161,19 @@ mod tests {
         // What it said never went into what's kept of it.
         assert!(!app.store.messages[id].body.contains("freeze"));
 
+        // Text or HTML goes by what was inside, not by the sealed message.
+        app.run(Action::ToggleHtml);
+        assert!(!app.shows_html(&app.unsealed(id).unwrap()));
+        assert!(app.toast.as_ref().unwrap().0.contains("only text"));
+        app.run(Action::ToggleHtml);
+        if let Some(Sealed::Open(u)) = app.crypt.opened.get_mut(&id) {
+            u.inner.html = Some("<p>Looks good overall</p>".into());
+        }
+        app.run(Action::ToggleHtml);
+        assert!(app.shows_html(&app.unsealed(id).unwrap()));
+        assert!(!app.toast.as_ref().unwrap().0.contains("only text"));
+        app.run(Action::ToggleHtml);
+
         // A reply quotes it, and is encrypted because Jonas has a key.
         app.run(Action::Reply);
         let c = app.compose.as_deref().unwrap();
@@ -1252,6 +1292,29 @@ mod tests {
         app.settings.autocrypt = false;
         let raw = app.seal_message(&outgoing(&from, &carol, &[]), account, false, false, false).unwrap();
         assert!(!String::from_utf8_lossy(&raw).contains("Autocrypt:"));
+    }
+
+    #[test]
+    fn a_draft_stays_one_to_sign() {
+        let (mut app, _tx) = crate::live::tests::live_app();
+        app.run(Action::New);
+        let c = app.compose.as_deref_mut().unwrap();
+        c.subject.set("Kiln rota");
+        c.sign = true;
+        let esc = ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Esc);
+        app.on_key(esc);
+        assert!(app.compose.is_none());
+        let id = app.store.messages.iter().position(|m| m.subject == "Kiln rota").unwrap();
+        // As after a restart: only what the cache kept.
+        app.crypt.signed.clear();
+        app.open_draft(id);
+        assert!(app.compose.as_deref().unwrap().sign);
+        // Changed back, it stays that way too.
+        app.compose.as_deref_mut().unwrap().sign = false;
+        app.on_key(esc);
+        app.crypt.signed.clear();
+        app.open_draft(id);
+        assert!(!app.compose.as_deref().unwrap().sign);
     }
 
     #[test]

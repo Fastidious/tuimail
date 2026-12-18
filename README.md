@@ -168,9 +168,10 @@ Plain text is shown when a message has it, and text sent as `format=flowed`
 (Thunderbird does) is joined up so it wraps to the pane instead of breaking
 at 72 columns. HTML-only mail is laid out for the terminal: headings, lists, quotes, tables and links. Layout tables are
 unfolded, hidden text stays hidden, and tracking pixels and spacers are left
-out. **Ctrl+V** switches between a message's text and its
-HTML (`prefer_html = true` starts with the HTML), and **Ctrl+W** opens the
-HTML in your browser, with nothing in it allowed to load.
+out. **Ctrl+V** switches between text and HTML for all the mail that has
+both, and is remembered (`prefer_html` in the config); mail with only one
+of them shows what it has. **Ctrl+W** opens the HTML in your browser, with
+nothing in it allowed to load.
 
 Pictures that come with the message are drawn in it: with the kitty graphics
 protocol (kitty, Ghostty, WezTerm), iTerm2's, or Sixel, and as coloured
@@ -242,9 +243,10 @@ Every setting is optional, and flags win over the file.
 
 tuimail opens the way you left it. A theme picked with **F2** or the
 palette, an icon set (**F3**), a colour depth (**F4**), threads (**Ctrl+T**),
-the full header (**Ctrl+B**), the folders shown or hidden (**Ctrl+O**) and
+the full header (**Ctrl+B**), the folders shown or hidden (**Ctrl+O**),
+text or HTML for the mail you read (**Ctrl+V**) and write (**Ctrl+K**), and
 the panes' sizes, dragged with the mouse, are written into the config file
-a moment after you choose them. Only those lines change; the rest of the
+as soon as you choose them. Only those lines change; the rest of the
 file, comments and accounts included, stays as it was. A flag given for one
 run (`--theme mono`) isn't written, nor is the colour depth found out from
 your terminal, and `--no-config` writes nothing. See
@@ -291,8 +293,10 @@ account: the status line says so, and **F5** starts it again.
 Everything uses Ctrl, so there are no modes. **Ctrl+K** opens the command
 palette, where you can run any action, jump to any folder, switch theme,
 open a link or attachment, or search all mail. Actions are grouped by what
-they're for; type and the best matches come first. **F1** lists every key,
-taken from your own bindings.
+they're for; type and the best matches come first. An action that switches
+something says what's in effect now, beside its key: the theme, flat or
+threaded, text or HTML. **F1** lists every key, taken from your own
+bindings.
 
 - **↑ ↓ PgUp PgDn** move · **Tab** next pane · **Enter** opens (a draft opens for editing)
 - **Type** to filter the list · **Esc** clears the filter or goes back
