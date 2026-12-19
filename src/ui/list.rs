@@ -93,7 +93,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
         right,
         focused: app.focus == Focus::List,
         unified: app.mixes_accounts(),
-        sent_view: app.search.is_none() && matches!(folder.role, Role::Sent | Role::Drafts),
+        sent_view: app.search.is_none() && matches!(folder.role, Role::Sent | Role::Drafts | Role::Waiting),
     };
 
     let mut hits = Vec::new();
@@ -124,6 +124,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
             format!("No mail matches “{q}”")
         } else if matches!(folder.role, Role::Inbox | Role::AllInboxes) {
             "Inbox zero. Enjoy it.".to_string()
+        } else if folder.role == Role::Waiting {
+            "Nobody owes you an answer.".to_string()
         } else {
             "Nothing here.".to_string()
         };

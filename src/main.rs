@@ -46,6 +46,7 @@ mod spell;
 mod sync;
 mod theme;
 mod ui;
+mod waiting;
 
 use std::io::{self, Write};
 use std::time::Duration;
@@ -290,6 +291,8 @@ fn start() -> io::Result<()> {
     if app.live.is_some() {
         if let Some(dir) = outbox::data_dir() {
             app.spell.keep_words_in(dir.join("words.txt"));
+            app.stopped = waiting::Stopped::open(dir.join("waiting.txt"));
+            app.rebuild();
             app.crypt = crypt::Crypt::open(dir);
         }
     } else {

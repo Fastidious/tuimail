@@ -117,7 +117,7 @@ reply_all = ["ctrl+shift+r", "alt+r"]
 # Every action name:
 # quit help about palette palette_writing next_theme next_icons next_color_depth toggle_folders
 # toggle_threads undo new reply reply_all forward archive delete move labels
-# star toggle_read select_all mark_all_read spam not_spam unsubscribe
+# star toggle_read select_all mark_all_read spam not_spam unsubscribe stop_waiting
 # open_html toggle_html html_default open_text load_pictures
 # full_header all_headers send save_draft attach preview plain_text encrypt sign
 # look_up_keys fix_spelling check_spelling check_mail add_account account_settings sign_in remove_account

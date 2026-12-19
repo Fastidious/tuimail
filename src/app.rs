@@ -159,6 +159,7 @@ const SECTIONS: &[(&str, &[Action])] = &[
             Action::ToggleRead,
             Action::Spam,
             Action::NotSpam,
+            Action::StopWaiting,
             Action::Unsubscribe,
             Action::SelectAll,
             Action::MarkAllRead,
@@ -287,6 +288,11 @@ pub(crate) enum Undo {
         original: Option<(usize, bool)>,
         compose: Box<Compose>,
     },
+    /// Waits stopped, as `waiting::Stopped` knows them.
+    Waiting {
+        label: String,
+        keys: Vec<String>,
+    },
     /// A message in the outbox, by its outbox id.
     Queued {
         id: String,
@@ -363,6 +369,8 @@ pub struct App {
     pub invites: HashMap<usize, crate::invite::State>,
     /// One-click unsubscribes on their way.
     pub unsubscribing: Vec<crate::lists::Pending>,
+    /// What you've stopped waiting for an answer to.
+    pub stopped: crate::waiting::Stopped,
     /// Messages whose long quotes you've unfolded.
     pub unfolded: HashSet<usize>,
     /// Messages marked to act on together (Shift+↑↓, Ctrl+A, Ctrl+click).
@@ -475,6 +483,7 @@ impl App {
             sel: None,
             marked: Default::default(),
             mark_anchor: None,
+            stopped: Default::default(),
             unfolded: Default::default(),
             unsubscribing: Vec::new(),
             invites: HashMap::new(),
@@ -621,6 +630,7 @@ impl App {
     }
 
     pub fn rebuild(&mut self) {
+        self.store.waiting = crate::waiting::find(&self.store, &self.stopped);
         let query = self.search.as_deref().map(search::parse);
         let words = query.as_ref().map(|q| q.words()).unwrap_or_default();
         let fts = match self.live.as_mut() {
@@ -880,7 +890,7 @@ impl App {
 
     /// The messages an action applies to: the selected one, or in threaded
     /// view the whole conversation as it appears in this folder.
-    fn targets(&self) -> Vec<usize> {
+    pub(crate) fn targets(&self) -> Vec<usize> {
         if !self.marked.is_empty() {
             let mut ids: Vec<usize> = self.msg_ids().into_iter().filter(|i| self.marked.contains(i)).collect();
             if self.view == View::Threaded {
@@ -1126,6 +1136,7 @@ impl App {
             Action::Spam => self.spam(true),
             Action::NotSpam => self.spam(false),
             Action::Unsubscribe => self.ask_unsubscribe(),
+            Action::StopWaiting => self.stop_waiting(),
             Action::AccountSettings => self.open_account_settings(),
             Action::PgpKeys => self.open_keys(),
             Action::OpenText => self.open_text(),
@@ -1185,6 +1196,12 @@ impl App {
             .unwrap_or(0)
     }
 
+    /// Have the selection stay where it is in the list when what's selected
+    /// leaves it.
+    pub(crate) fn keep_place(&mut self) {
+        self.keep_pos = self.sel_pos();
+    }
+
     fn perform(&mut self, label: String, ids: Vec<usize>, f: impl Fn(&mut Message)) {
         if ids.is_empty() {
             return;
@@ -1230,6 +1247,7 @@ impl App {
                     self.toast(format!("Undone: {label}"));
                 }
             }
+            Some(Undo::Waiting { label, keys }) => self.wait_again(&label, &keys),
             Some(Undo::Queued { id, compose }) => self.unsend(&id, compose),
             Some(Undo::Sent { id, original, compose }) => {
                 self.store.messages[id].deleted = true;
@@ -1249,7 +1267,7 @@ impl App {
 
     /// Whether the palette offers an action here: some only make sense
     /// for some messages.
-    fn offered(&self, a: Action) -> bool {
+    pub(crate) fn offered(&self, a: Action) -> bool {
         let here = self.sel.map(|id| &self.store.messages[id]);
         let in_spam = here.is_some_and(|m| m.folder == Role::Spam);
         // With a draft open, only what leaves it be: not the mail behind
@@ -1271,6 +1289,7 @@ impl App {
             Action::Spam => here.is_some() && !in_spam && !self.is_queued(self.sel.unwrap_or(0)),
             Action::NotSpam => in_spam,
             Action::Unsubscribe => here.is_some_and(|m| m.unsubscribe().is_some()),
+            Action::StopWaiting => self.can_stop_waiting(),
             // The demo's made-up accounts can't be taken out.
             Action::RemoveAccount => self.live.is_some(),
             Action::OpenText => here.is_some_and(|m| !m.body.is_empty()),

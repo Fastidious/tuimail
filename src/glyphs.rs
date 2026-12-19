@@ -144,6 +144,7 @@ impl Glyphs {
             Role::AllInboxes | Role::Inbox => "\u{f01c}",
             Role::Unread => "\u{f0e0}",
             Role::Flagged => "\u{f024}",
+            Role::Waiting => "\u{f017}",
             Role::Drafts => "\u{f040}",
             Role::Sent => "\u{f1d8}",
             Role::Archive => "\u{f187}",

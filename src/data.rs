@@ -1,6 +1,6 @@
 //! Mail model and a hand-written demo mailbox used until real sync exists.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use chrono::{DateTime, Duration, Local, NaiveTime, TimeZone};
@@ -11,6 +11,8 @@ pub enum Role {
     AllInboxes,
     Unread,
     Flagged,
+    /// Where you wrote last and nobody has answered (see `waiting`).
+    Waiting,
     Inbox,
     Drafts,
     Sent,
@@ -27,7 +29,7 @@ pub enum Role {
 
 impl Role {
     pub fn is_unified(self) -> bool {
-        matches!(self, Role::AllInboxes | Role::Unread | Role::Flagged | Role::Outbox)
+        matches!(self, Role::AllInboxes | Role::Unread | Role::Flagged | Role::Waiting | Role::Outbox)
     }
 }
 
@@ -410,9 +412,21 @@ pub struct Store {
     pub folders: Vec<Folder>,
     pub messages: Vec<Message>,
     pub now: DateTime<Local>,
+    /// Your messages nobody has answered, as of the last rebuild.
+    pub waiting: HashSet<usize>,
 }
 
 impl Store {
+    pub fn empty() -> Store {
+        Store {
+            accounts: Vec::new(),
+            folders: Vec::new(),
+            messages: Vec::new(),
+            now: Local::now(),
+            waiting: HashSet::new(),
+        }
+    }
+
     pub fn in_folder(&self, f: &Folder, m: &Message) -> bool {
         if m.deleted {
             return false;
@@ -421,6 +435,7 @@ impl Store {
             Role::AllInboxes => m.folder == Role::Inbox,
             Role::Unread => m.unread && matches!(m.folder, Role::Inbox | Role::Archive),
             Role::Flagged => m.flagged && !matches!(m.folder, Role::Trash | Role::Spam),
+            Role::Waiting => self.waiting.contains(&m.id),
             Role::Label => {
                 Some(m.account) == f.account
                     && m.labels.contains(&f.path)
@@ -579,6 +594,7 @@ impl Store {
             f(None, "All Inboxes", Role::AllInboxes),
             f(None, "Unread", Role::Unread),
             f(None, "Flagged", Role::Flagged),
+            f(None, "Waiting", Role::Waiting),
             f(Some(0), "Inbox", Role::Inbox),
             f(Some(0), "Drafts", Role::Drafts),
             f(Some(0), "Sent", Role::Sent),
@@ -712,7 +728,7 @@ impl Store {
             b.add(3, Inbox, 10, None, rafael, &[YOU], Day(2, 15, 3), "Logo feedback, round 2", LOGO_1).replied().id;
         b.add(3, Sent, 10, Some(r0), YOU, &[rafael], Day(2, 17, 40), "Re: Logo feedback, round 2", LOGO_2);
 
-        Store { accounts, folders, messages: b.msgs, now }
+        Store { accounts, folders, messages: b.msgs, now, waiting: HashSet::new() }
     }
 }
 

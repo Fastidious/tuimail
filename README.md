@@ -239,6 +239,16 @@ first. A list that offers one-click unsubscribing (RFC 8058) is told so
 directly; one that only has a web page has it opened; one that wants an
 email gets one written for you to send. Nothing is ever sent by itself.
 
+### Waiting for an answer
+
+**Waiting**, under Flagged in the folders, has the conversations of the last
+thirty days where you wrote last and nobody has answered. One leaves as soon
+as somebody does, and **Ctrl+K › Stop waiting for an answer** takes it out
+yourself (**Ctrl+Z** puts it back); write again, and it's a new wait. Mail to
+yourself, to mailing lists and to addresses nobody reads (`noreply@` and the
+like) doesn't count, and a message that bounced is still waiting. It's worked
+out from the mail that's here, whichever app you sent it from.
+
 ### Many at once
 
 **Shift+↑ ↓** (or Shift+click) picks a run of messages, **Ctrl+click** picks

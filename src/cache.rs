@@ -97,7 +97,7 @@ pub fn role_name(r: Role) -> &'static str {
         Role::Spam => "spam",
         Role::Trash => "trash",
         Role::Label => "label",
-        Role::AllInboxes | Role::Unread | Role::Flagged | Role::Folder | Role::Outbox => "folder",
+        Role::AllInboxes | Role::Unread | Role::Flagged | Role::Waiting | Role::Folder | Role::Outbox => "folder",
     }
 }
 

@@ -105,12 +105,12 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
                     x += 2;
                 }
                 let count = match f.role {
-                    Role::Drafts | Role::Outbox => Some(st.total_in(f)).filter(|n| *n > 0),
+                    Role::Drafts | Role::Outbox | Role::Waiting => Some(st.total_in(f)).filter(|n| *n > 0),
                     _ => Some(unread).filter(|n| *n > 0),
                 };
                 let mut end = right;
                 if let Some(n) = count {
-                    let style = if f.role == Role::Drafts {
+                    let style = if matches!(f.role, Role::Drafts | Role::Waiting) {
                         italic(p.faint)
                     } else if mono {
                         fg(p.fg)
@@ -150,11 +150,13 @@ fn rail_icon(g: &Glyphs, role: Role) -> &'static str {
         IconSet::Unicode => match role {
             Role::Unread => "●",
             Role::Flagged => "★",
+            Role::Waiting => "◔",
             _ => "◎",
         },
         IconSet::Ascii => match role {
             Role::Unread => "U",
             Role::Flagged => "!",
+            Role::Waiting => "W",
             _ => "A",
         },
     }

@@ -152,7 +152,12 @@ pub fn folders_of(account: usize, rows: &[FolderRow]) -> Vec<Folder> {
 
 fn unified(outbox: bool) -> Vec<Folder> {
     let f = |name: &str, role| Folder { account: None, name: name.into(), role, path: String::new() };
-    let mut out = vec![f("All Inboxes", Role::AllInboxes), f("Unread", Role::Unread), f("Flagged", Role::Flagged)];
+    let mut out = vec![
+        f("All Inboxes", Role::AllInboxes),
+        f("Unread", Role::Unread),
+        f("Flagged", Role::Flagged),
+        f("Waiting", Role::Waiting),
+    ];
     // Only while something waits to go out.
     if outbox {
         out.push(f("Outbox", Role::Outbox));
@@ -181,7 +186,7 @@ impl Live {
     pub fn open(accounts: Vec<Account>, signatures: &HashMap<String, String>) -> Result<(Store, Live), String> {
         let cache = Cache::open_default()?;
         let (tx, events) = channel();
-        let mut store = Store { accounts: Vec::new(), folders: Vec::new(), messages: Vec::new(), now: Local::now() };
+        let mut store = Store::empty();
         let mut live = Live {
             cache,
             accounts: Vec::new(),
@@ -258,7 +263,7 @@ impl Live {
     #[cfg(test)]
     pub fn for_test_with(cache: Cache, accounts: Vec<Account>) -> (Store, Live) {
         let (tx, events) = channel();
-        let mut store = Store { accounts: Vec::new(), folders: Vec::new(), messages: Vec::new(), now: Local::now() };
+        let mut store = Store::empty();
         let mut live = Live {
             cache,
             accounts: Vec::new(),

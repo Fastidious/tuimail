@@ -45,6 +45,7 @@ pub enum Action {
     Spam,
     NotSpam,
     Unsubscribe,
+    StopWaiting,
     AccountSettings,
     RemoveAccount,
     PgpKeys,
@@ -75,7 +76,7 @@ pub enum Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 53] = [
+    pub const ALL: [Action; 54] = [
         Action::Quit,
         Action::Help,
         Action::About,
@@ -114,6 +115,7 @@ impl Action {
         Action::Spam,
         Action::NotSpam,
         Action::Unsubscribe,
+        Action::StopWaiting,
         Action::AccountSettings,
         Action::RemoveAccount,
         Action::PgpKeys,
@@ -173,6 +175,7 @@ impl Action {
             Action::Spam => "spam",
             Action::NotSpam => "not_spam",
             Action::Unsubscribe => "unsubscribe",
+            Action::StopWaiting => "stop_waiting",
             Action::AccountSettings => "account_settings",
             Action::RemoveAccount => "remove_account",
             Action::PgpKeys => "pgp_keys",
@@ -232,6 +235,7 @@ impl Action {
             Action::Spam => "Move to Spam",
             Action::NotSpam => "Not spam: back to the Inbox",
             Action::Unsubscribe => "Unsubscribe from this list…",
+            Action::StopWaiting => "Stop waiting for an answer",
             Action::AccountSettings => "Account settings…",
             Action::RemoveAccount => "Remove this account…",
             Action::PgpKeys => "PGP keys…",
