@@ -54,7 +54,17 @@ pub struct MsgRow {
 #[derive(Clone, Debug)]
 pub enum Row {
     Header(Bucket),
+    /// The space around a header.
+    Gap,
     Msg(MsgRow),
+}
+
+/// A header with space below it, and above it unless it's the first.
+fn push_header(rows: &mut Vec<Row>, b: Bucket) {
+    if !rows.is_empty() {
+        rows.push(Row::Gap);
+    }
+    rows.extend([Row::Header(b), Row::Gap]);
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -600,7 +610,7 @@ impl App {
                 for id in ids {
                     let b = bucket(&st.messages[id].date, &st.now);
                     if last.as_ref() != Some(&b) {
-                        rows.push(Row::Header(b.clone()));
+                        push_header(&mut rows, b.clone());
                         last = Some(b);
                     }
                     rows.push(Row::Msg(MsgRow { id, depth: 0, guides: vec![], last: true, count: 0 }));
@@ -638,7 +648,7 @@ impl App {
                     let newest = ids.iter().map(|&i| st.messages[i].date).max().unwrap_or(st.now);
                     let b = bucket(&newest, &st.now);
                     if last.as_ref() != Some(&b) {
-                        rows.push(Row::Header(b.clone()));
+                        push_header(&mut rows, b.clone());
                         last = Some(b);
                     }
                     let set: HashSet<usize> = ids.iter().copied().collect();
@@ -697,6 +707,18 @@ impl App {
 
     pub fn row_of(&self, id: usize) -> Option<usize> {
         self.rows.iter().position(|r| matches!(r, Row::Msg(m) if m.id == id))
+    }
+
+    /// How many messages a page up and a page down are from the selected
+    /// one. The list holds `list_page` rows, headers and the space around
+    /// them too, so both ends of a page are on screen and no mail is skipped.
+    fn pages(&self) -> (isize, isize) {
+        let Some(s) = self.sel.and_then(|id| self.row_of(id)) else { return (1, 1) };
+        let msgs = |rows: &[Row]| rows.iter().filter(|r| matches!(r, Row::Msg(_))).count().max(1) as isize;
+        // Going up, a message can bring its header and a gap with it.
+        let top = (s + 3).saturating_sub(self.list_page).min(s);
+        let bottom = (s + self.list_page).clamp(s + 1, self.rows.len());
+        (msgs(&self.rows[top..s]), msgs(&self.rows[s + 1..bottom]))
     }
 
     fn sel_pos(&self) -> Option<usize> {
@@ -2219,18 +2241,18 @@ impl App {
     }
 
     fn key_list(&mut self, code: KeyCode, plain: bool, shift: bool) {
-        let page = self.list_page.max(1) as isize;
+        let (up, down) = self.pages();
         match code {
             KeyCode::Up if shift => self.extend_marks(-1),
             KeyCode::Down if shift => self.extend_marks(1),
-            KeyCode::PageUp if shift => self.extend_marks(-page),
-            KeyCode::PageDown if shift => self.extend_marks(page),
+            KeyCode::PageUp if shift => self.extend_marks(-up),
+            KeyCode::PageDown if shift => self.extend_marks(down),
             KeyCode::Home if shift => self.extend_marks(isize::MIN / 2),
             KeyCode::End if shift => self.extend_marks(isize::MAX / 2),
             KeyCode::Up => self.move_sel(-1),
             KeyCode::Down => self.move_sel(1),
-            KeyCode::PageUp => self.move_sel(-page),
-            KeyCode::PageDown => self.move_sel(page),
+            KeyCode::PageUp => self.move_sel(-up),
+            KeyCode::PageDown => self.move_sel(down),
             KeyCode::Home => self.move_sel(isize::MIN / 2),
             KeyCode::End => self.move_sel(isize::MAX / 2),
             KeyCode::Enter => self.open_selected(),

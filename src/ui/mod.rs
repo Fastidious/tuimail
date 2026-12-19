@@ -719,6 +719,57 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn headers_in_the_list_have_space_around_them() {
+        use crate::app::Row;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        for (threaded, h) in [14, 24, 44].into_iter().flat_map(|h| [(false, h), (true, h)]) {
+            let mut a = app(0, IconSet::Unicode, Depth::True, threaded);
+            // Below the first, above and below the others, and nowhere else.
+            let heads: Vec<usize> = (0..a.rows.len()).filter(|&i| matches!(a.rows[i], Row::Header(_))).collect();
+            assert!(heads.len() > 2 && heads[0] == 0);
+            let want: Vec<usize> = heads.iter().flat_map(|&h| [h.wrapping_sub(1), h + 1]).skip(1).collect();
+            let gaps: Vec<usize> = (0..a.rows.len()).filter(|&i| matches!(a.rows[i], Row::Gap)).collect();
+            assert_eq!(gaps, want);
+
+            // A page at a time, down and up, no message is passed over
+            // unseen; and a line at a time, a header comes into view with
+            // its first message.
+            a.focus = Focus::List;
+            let ids = a.msg_ids();
+            let key = |a: &mut App, code| a.on_key(KeyEvent::new(code, KeyModifiers::empty()));
+            let seen = |a: &App| a.hits.list.iter().map(|h| h.1).collect::<Vec<_>>();
+            for (from, page, to) in
+                [(KeyCode::Home, KeyCode::PageDown, ids.last()), (KeyCode::End, KeyCode::PageUp, ids.first())]
+            {
+                key(&mut a, from);
+                render_text(&mut a, 120, h);
+                let (mut all, mut pages) = (seen(&a), 0);
+                while a.sel != to.copied() {
+                    key(&mut a, page);
+                    render_text(&mut a, 120, h);
+                    assert!(seen(&a).contains(&a.sel.unwrap()));
+                    all.extend(seen(&a));
+                    pages += 1;
+                }
+                assert!(ids.iter().all(|id| all.contains(id)), "{page:?}");
+                assert!(h < 44 || pages <= ids.len() / 4, "{pages} pages of {}", ids.len());
+            }
+            key(&mut a, KeyCode::End);
+            render_text(&mut a, 120, h);
+            let under = |a: &App, i: usize| matches!(&a.rows[i + 2], Row::Msg(m) if Some(m.id) == a.sel);
+            for _ in 0..ids.len() {
+                key(&mut a, KeyCode::Up);
+                render_text(&mut a, 120, h);
+                if let Some(&i) = heads.iter().find(|&&i| under(&a, i)) {
+                    // The smallest windows have no room for all three rows.
+                    assert!(a.list_offset <= i || a.list_page < 3, "its header is in view");
+                }
+            }
+            assert!(a.list_offset == 0 || a.list_page < 3);
+        }
+    }
+
+    #[test]
     fn your_own_mail_has_your_initials() {
         for full in [false, true] {
             let mut a = app(0, IconSet::Unicode, Depth::True, false);

@@ -75,12 +75,11 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
     let rows = &app.rows;
     let mut off = app.list_offset.min(rows.len().saturating_sub(1));
     if let Some(s) = app.sel.and_then(|id| app.row_of(id)) {
-        if s <= off {
-            off = s;
-            if s > 0 && matches!(rows[s - 1], Row::Header(_)) {
-                off = s - 1;
-            }
-        }
+        // The first message under a header brings the header with it.
+        off = off.min(match rows[..s] {
+            [.., Row::Header(_), Row::Gap] => s - 2,
+            _ => s,
+        });
         while off < s && (s - off + 1) as u16 > avail {
             off += 1;
         }
@@ -105,6 +104,10 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
                 paint::put(buf, area, area.x + 8, y, g.vrule, fg(p.faint));
                 let col = paint::lerp(p.accent, p.list, 0.3);
                 paint::put(buf, area, area.x + 10, y, &b.label(&st.now), bold(col));
+            }
+            // The rail runs on through the space.
+            Row::Gap => {
+                paint::put(buf, area, area.x + 8, y, g.vrule, fg(p.faint));
             }
             Row::Msg(r) => {
                 let rect = Rect::new(area.x, y, area.width, 1);
