@@ -1,0 +1,82 @@
+# tuimail's releases on git.mills.io. scripts/release.sh tags the version
+# in Cargo.toml and publishes it; with --snapshot it builds the same
+# archives into dist/ without publishing anything.
+version: 2
+
+project_name: tuimail
+
+# GITEA_TOKEN is the only token read, even when a GitHub one is set too.
+force_token: gitea
+
+builds:
+  # Apple's own linker and SDK, for both kinds of Mac.
+  - id: macos
+    builder: rust
+    binary: tuimail
+    command: build
+    flags: [--release, --locked]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    targets:
+      - aarch64-apple-darwin
+      - x86_64-apple-darwin
+
+  # musl, so one binary runs on any distribution. zig is the C compiler
+  # and linker.
+  - id: linux
+    builder: rust
+    binary: tuimail
+    command: zigbuild
+    flags: [--release, --locked]
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    targets:
+      - aarch64-unknown-linux-musl
+      - x86_64-unknown-linux-musl
+
+# Signs the macOS binaries with the Developer ID in MACOS_SIGN_P12, with
+# the hardened runtime, and has Apple notarise them before they are
+# archived. scripts/release.sh sets these from the signing directory;
+# without MACOS_SIGN_P12 (UNSIGNED=1) the binaries keep the linker's
+# ad-hoc signature.
+notarize:
+  macos:
+    - enabled: '{{ isEnvSet "MACOS_SIGN_P12" }}'
+      ids:
+        - macos
+      sign:
+        certificate: "{{ .Env.MACOS_SIGN_P12 }}"
+        password: "{{ .Env.MACOS_SIGN_PASSWORD }}"
+      notarize:
+        issuer_id: "{{ .Env.MACOS_NOTARY_ISSUER_ID }}"
+        key_id: "{{ .Env.MACOS_NOTARY_KEY_ID }}"
+        key: "{{ .Env.MACOS_NOTARY_KEY }}"
+        wait: true
+        # The longest Apple lets the notary token live.
+        timeout: 20m
+
+archives:
+  - formats:
+      - tar.gz
+    files:
+      - README.md
+      - LICENSE-MIT
+      - LICENSE-APACHE
+      - examples/config.toml
+      - src: doc/tuimail.1
+        strip_parent: true
+
+checksum:
+  name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"
+
+changelog:
+  use: git
+  sort: asc
+
+release:
+  gitea:
+    owner: fastidious
+    name: tuimail
+  name_template: "{{ .Tag }}"
+
+gitea_urls:
+  api: https://git.mills.io/api/v1/
+  download: https://git.mills.io

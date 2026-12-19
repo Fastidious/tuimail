@@ -33,6 +33,12 @@ cargo install --path .                     # puts tuimail in ~/.cargo/bin
 install -Dm644 doc/tuimail.1 ~/.local/share/man/man1/tuimail.1   # man tuimail
 ```
 
+On macOS, if you rebuild often, use `scripts/install.sh` instead. It builds
+tuimail, signs it with your Apple Development certificate and puts it in
+`~/.local/bin`. Without a certificate's signature, every build is a new
+program to the keychain, and it asks for your password again even after
+**Always Allow**.
+
 Or run it from the source without installing:
 
 ```sh
@@ -373,6 +379,27 @@ Below 100 columns the folders fold into a rail of icons and account dots;
 below 64 they're hidden.
 
 ![The Paper look, with an HTML newsletter laid out in the terminal](docs/paper.png)
+
+## Releases
+
+```sh
+scripts/release.sh --snapshot              # every release archive into dist/, nothing published
+UNSIGNED=1 scripts/release.sh --snapshot   # the same, without signing or notarising
+scripts/release.sh                         # tag the version, push the tag, publish the release
+```
+
+- **Before:** set `version` in `Cargo.toml` and commit it; that's the version
+  that gets tagged.
+- **What it does:** from a clean `main` matching origin, it runs the tests,
+  tags and pushes, then goreleaser ([.goreleaser.yml](.goreleaser.yml))
+  builds and publishes the archives on git.mills.io: macOS and Linux, amd64
+  and arm64. It needs `GITEA_TOKEN` with the `write:repository` scope, and
+  Go, rustup, zig and cargo-zigbuild.
+- **Notes:** `docs/releases/<tag>.md` if it exists (or the file
+  `NOTES=<file>` names), else the commits since the last tag.
+- **Signing:** the macOS binaries are signed with a Developer ID and
+  notarised by Apple. The signing files are described in
+  [scripts/release.sh](scripts/release.sh).
 
 ## Licence
 
