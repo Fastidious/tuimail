@@ -475,7 +475,9 @@ fn palette(
     let r = window(area, 76, (lines.len() as u16).clamp(6, 18) + 1);
     let bg = surface(p);
     frame(buf, r, p, g, "", bg);
-    let cursor = input(buf, r, r.y + 1, &c.input, "Type a command, a folder, or search all mail…", p, g);
+    let ask =
+        if app.compose.is_some() { "Type a command…" } else { "Type a command, a folder, or search all mail…" };
+    let cursor = input(buf, r, r.y + 1, &c.input, ask, p, g);
     paint::hline(buf, r, r.x + 1, r.y + 2, r.width - 2, g.rule, fg(p.rule));
 
     let list = Rect::new(r.x + 1, r.y + 3, r.width - 2, r.height.saturating_sub(4));

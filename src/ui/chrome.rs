@@ -41,7 +41,7 @@ pub fn status(buf: &mut Buffer, r: Rect, app: &App, theme: &Theme, g: &Glyphs) {
     }
 
     let help = app.keymap.hint(Action::Help);
-    let palette = app.keymap.hint(Action::Palette);
+    let palette = app.palette_key();
     let hint = if r.width < 90 || palette.is_empty() {
         format!("{help} keys")
     } else {
@@ -56,6 +56,7 @@ pub fn status(buf: &mut Buffer, r: Rect, app: &App, theme: &Theme, g: &Glyphs) {
     };
 
     if let Some((msg, _, warn)) = &app.toast {
+        let msg = &app.keyed(msg);
         let w = fmt::width(msg) as u16;
         let mid = r.x + r.width.saturating_sub(w) / 2;
         let start = mid.max(x + 3);
@@ -159,7 +160,7 @@ fn help_rows(km: &Keymap) -> Vec<HelpRow> {
         .collect();
     if !rest.is_empty() {
         rows.push(HelpRow::Gap);
-        rows.push(HelpRow::Head("ALSO IN CTRL+K".into()));
+        rows.push(HelpRow::Head("ALSO IN THE PALETTE".into()));
         rows.extend(rest);
     }
     rows

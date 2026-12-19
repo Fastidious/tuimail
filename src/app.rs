@@ -586,6 +586,25 @@ impl App {
         self.toast = Some((msg.into(), Instant::now(), true));
     }
 
+    /// The action that opens the palette from here.
+    fn palette_action(&self) -> Action {
+        if self.compose.is_some() { Action::WritingPalette } else { Action::Palette }
+    }
+
+    /// The key that opens the palette from here, or "" if it has none.
+    pub fn palette_key(&self) -> String {
+        self.keymap.hint(self.palette_action())
+    }
+
+    /// A message as it's shown: the palette's key in it ("Ctrl+K › …") is
+    /// the one that works here.
+    pub fn keyed(&self, text: &str) -> String {
+        match self.palette_key() {
+            k if k.is_empty() => text.to_string(),
+            k => text.replace("Ctrl+K ›", &format!("{k} ›")),
+        }
+    }
+
     pub(crate) fn undo_hint(&self) -> String {
         format!("{} undo", self.keymap.hint(Action::Undo))
     }
@@ -946,7 +965,7 @@ impl App {
                 self.quit = true;
             }
             Action::Help => self.overlay = Some(Overlay::Help(0)),
-            Action::Palette => self.open_palette(),
+            Action::Palette | Action::WritingPalette => self.open_palette(),
             Action::NextTheme => {
                 self.theme = (self.theme + 1) % THEMES.len();
                 self.chose("theme");
@@ -1230,6 +1249,21 @@ impl App {
     fn offered(&self, a: Action) -> bool {
         let here = self.sel.map(|id| &self.store.messages[id]);
         let in_spam = here.is_some_and(|m| m.folder == Role::Spam);
+        // With a draft open, only what leaves it be: not the mail behind
+        // it, and nothing that would open another in its place.
+        if self.compose.is_some() && a.scope() == Scope::Main {
+            return match a {
+                Action::HtmlDefault
+                | Action::PgpKeys
+                | Action::MakeKey
+                | Action::ImportKey
+                | Action::ExportKey
+                | Action::BackupKey => true,
+                // The demo goes away when an account is added.
+                Action::AddAccount | Action::SignIn => self.live.is_some(),
+                _ => false,
+            };
+        }
         match a {
             Action::Spam => here.is_some() && !in_spam && !self.is_queued(self.sel.unwrap_or(0)),
             Action::NotSpam => in_spam,
@@ -1405,9 +1439,9 @@ impl App {
     /// The next misspelt word, with what to do about it.
     fn fix_spelling(&mut self) {
         if !self.settings.spelling {
-            let k = self.keymap.hint(Action::Palette);
+            let k = self.palette_key();
             let name = Action::CheckSpelling.label();
-            return self.toast(format!("Spelling isn't checked · {k} › {name}, outside this window"));
+            return self.toast(format!("Spelling isn't checked · {k} › {name}"));
         }
         if !self.spell.ready() {
             return self.warn(self.spell.why_not());
@@ -1629,7 +1663,7 @@ impl App {
             }
         }
         add(acts);
-        if let Some(id) = self.sel {
+        if let Some(id) = self.sel.filter(|_| !writing) {
             let opened = self.unsealed(id);
             let m = opened.as_ref().unwrap_or(&st.messages[id]);
             let mut here = Vec::new();
@@ -1661,7 +1695,7 @@ impl App {
             add(here);
         }
         let mut folders = Vec::new();
-        for (i, f) in st.folders.iter().enumerate() {
+        for (i, f) in st.folders.iter().enumerate().filter(|_| !writing) {
             let label = match f.account {
                 Some(a) => format!("{} › {}", st.accounts[a].name, f.name),
                 None => f.name.to_string(),
@@ -1683,7 +1717,7 @@ impl App {
         }
         add(themes);
 
-        if !q.is_empty() {
+        if !q.is_empty() && !writing {
             let query = search::parse(q);
             let mut found: Vec<&Message> = st.messages.iter().filter(|m| query.matches(st, m)).collect();
             found.sort_by_key(|m| std::cmp::Reverse(m.date));
@@ -1715,6 +1749,8 @@ impl App {
                 }
             }
             groups.push((strong - 1, items));
+        }
+        if !q.is_empty() {
             groups.sort_by_key(|(s, _)| std::cmp::Reverse(*s));
         }
         groups.into_iter().flat_map(|(_, items)| items).collect()
@@ -2198,7 +2234,7 @@ impl App {
     }
 
     fn key_overlay(&mut self, ev: &KeyEvent, key: Key) {
-        let palette_key = self.keymap.keys_for(Action::Palette).contains(&key);
+        let palette_key = self.keymap.keys_for(self.palette_action()).contains(&key);
         let headers_key = self.keymap.keys_for(Action::AllHeaders).contains(&key);
         let Some(ov) = self.overlay.as_mut() else { return };
         match ov {
@@ -2853,7 +2889,7 @@ pub(crate) mod tests {
         // Every action has one place, bar the palette itself.
         for a in Action::ALL {
             let places = SECTIONS.iter().flat_map(|(_, v)| v.iter()).filter(|&&b| b == a).count();
-            assert_eq!(places, usize::from(a != Action::Palette), "{a:?}");
+            assert_eq!(places, usize::from(!matches!(a, Action::Palette | Action::WritingPalette)), "{a:?}");
         }
         let headings = |a: &App, q: &str| {
             let mut v: Vec<&str> = a.palette_items(q).iter().map(|i| i.group).collect();
@@ -2874,6 +2910,58 @@ pub(crate) mod tests {
         press(&mut a, "ctrl+n");
         assert_eq!(headings(&a, "")[..2], ["This draft", "Write"]);
         assert!(matches!(a.palette_items("")[0].cmd, Cmd::Run(Action::Send)));
+    }
+
+    #[test]
+    fn the_palette_opens_while_writing_and_spares_the_draft() {
+        use crate::ui::tests::render_text;
+        let mut a = writing("one two three");
+        // Ctrl+K edits, as everywhere text is typed; Ctrl+X is the palette.
+        press(&mut a, "ctrl+home");
+        press(&mut a, "ctrl+right");
+        press(&mut a, "ctrl+k");
+        assert!(a.overlay.is_none());
+        let text = draft(&a).body.text();
+        assert!(text.len() < "one two three".len() && "one two three".starts_with(&text), "{text:?}");
+        press(&mut a, "ctrl+z");
+        assert_eq!(draft(&a).body.text(), "one two three");
+        assert!(render_text(&mut a, 120, 40).contains("Ctrl+X commands"));
+        press(&mut a, "ctrl+x");
+        assert!(matches!(a.overlay, Some(Overlay::Palette(_))));
+        assert!(render_text(&mut a, 120, 40).contains("Sign this message"));
+        press(&mut a, "ctrl+x");
+        assert!(a.overlay.is_none() && a.compose.is_some(), "the same key closes it");
+
+        // Nothing in it is about the mail behind, whatever's typed.
+        for q in ["", "a", "reply", "new", "inbox", "porto", "archive", "open"] {
+            for i in a.palette_items(q) {
+                assert!(matches!(i.cmd, Cmd::Run(_) | Cmd::Theme(_)), "{q:?} offers {}", i.label);
+            }
+        }
+        // And everything in it leaves the draft as it was written.
+        let all: Vec<Cmd> = a.palette_items("").into_iter().map(|i| i.cmd).collect();
+        assert!(all.iter().any(|c| matches!(c, Cmd::Run(Action::SignOnly))));
+        assert!(all.iter().any(|c| matches!(c, Cmd::Run(Action::MakeKey))));
+        for cmd in all {
+            if matches!(cmd, Cmd::Run(Action::Send)) {
+                continue;
+            }
+            let said = format!("{cmd:?}");
+            a.execute(cmd);
+            assert_eq!(a.compose.as_deref().map(|c| c.body.text()).as_deref(), Some("one two three"), "{said}");
+        }
+        a.overlay = None;
+
+        // Messages name the key that works where they're read.
+        a.toast("No PGP key · Ctrl+K › Make a PGP key");
+        assert!(render_text(&mut a, 140, 40).contains("Ctrl+X › Make a PGP key"));
+        a.compose.as_mut().unwrap().warning = Some("No key for Bo · Ctrl+K › Look up keys".into());
+        assert!(render_text(&mut a, 140, 40).contains("Ctrl+X › Look up keys"));
+        a.compose = None;
+        let screen = render_text(&mut a, 140, 40);
+        assert!(screen.contains("Ctrl+K › Make a PGP key"), "{screen}");
+        a.toast = None;
+        assert!(render_text(&mut a, 140, 40).contains("Ctrl+K commands"));
     }
 
     #[test]

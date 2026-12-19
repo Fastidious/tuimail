@@ -33,7 +33,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
     let r = window(area);
     let bg = surface(p);
     let spelling_key = app.keymap.hint(Action::FixSpelling);
-    let (title, hints, pgp, format) = {
+    let (title, hints, pgp, format, warning) = {
         let c = app.compose.as_deref()?;
         let km = &app.keymap;
         let hint = |a: Action, what: &str| {
@@ -59,7 +59,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
             ]
         };
         let format = if c.html { "text and HTML" } else { "plain text only" };
-        (c.title(), hints, app.compose_pgp_note(c), format)
+        let pgp = app.compose_pgp_note(c).map(|(note, warn)| (app.keyed(&note), warn));
+        (c.title(), hints, pgp, format, c.warning.as_deref().map(|w| app.keyed(w)))
     };
     frame(buf, r, p, g, title, bg);
     let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
@@ -215,7 +216,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
         let room = inner.right().saturating_sub(x_label + 2) / 2;
         x = paint::put_fit(buf, inner, x, foot_y, &format!("“{}”", fix.word), room, bold(p.flag)) + 3;
     }
-    if let Some(wmsg) = c.warning.as_ref().filter(|_| c.fix.is_none()) {
+    if let Some(wmsg) = warning.as_ref().filter(|_| c.fix.is_none()) {
         let x = paint::put(buf, inner, x_label, foot_y, g.flag, fg(p.flag));
         paint::put_fit(buf, inner, x + 1, foot_y, wmsg, inner.right().saturating_sub(x + 3), bold(p.flag));
     } else {

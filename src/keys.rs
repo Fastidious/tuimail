@@ -58,6 +58,9 @@ pub enum Action {
     LookupKeys,
     FixSpelling,
     CheckSpelling,
+    /// The palette again, from the compose window: the key it has outside
+    /// edits text there.
+    WritingPalette,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,7 +74,7 @@ pub enum Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 51] = [
+    pub const ALL: [Action; 52] = [
         Action::Quit,
         Action::Help,
         Action::Palette,
@@ -123,6 +126,7 @@ impl Action {
         Action::LookupKeys,
         Action::FixSpelling,
         Action::CheckSpelling,
+        Action::WritingPalette,
     ];
 
     /// The name used in the config file.
@@ -179,6 +183,7 @@ impl Action {
             Action::LookupKeys => "look_up_keys",
             Action::FixSpelling => "fix_spelling",
             Action::CheckSpelling => "check_spelling",
+            Action::WritingPalette => "palette_writing",
         }
     }
 
@@ -187,7 +192,7 @@ impl Action {
         match self {
             Action::Quit => "Quit",
             Action::Help => "Show keys",
-            Action::Palette => "Command palette",
+            Action::Palette | Action::WritingPalette => "Command palette",
             Action::NextTheme => "Next theme",
             Action::NextIcons => "Next icon set",
             Action::NextDepth => "Next colour depth",
@@ -255,7 +260,8 @@ impl Action {
             | Action::PlainText
             | Action::SignOnly
             | Action::LookupKeys
-            | Action::FixSpelling => Scope::Compose,
+            | Action::FixSpelling
+            | Action::WritingPalette => Scope::Compose,
             _ => Scope::Main,
         }
     }
@@ -419,6 +425,9 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+o", Action::Attach),
     ("ctrl+p", Action::Preview),
     ("ctrl+l", Action::Encrypt),
+    ("ctrl+g", Action::SignOnly),
+    // Ctrl+K deletes to the end of the line there.
+    ("ctrl+x", Action::WritingPalette),
     ("f5", Action::Sync),
     ("f7", Action::FixSpelling),
 ];

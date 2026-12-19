@@ -240,13 +240,13 @@ or `~/.local/share/tuimail/keys`) with the keys of the people you write to.
 - **Writing.** **Ctrl+L** in the compose window encrypts (and signs) to
   everyone and to you; the PGP line says who has a key and who doesn't.
   The subject is encrypted too, and Bcc recipients aren't named to the
-  others. **Ctrl+K › Sign this message** signs without encrypting. A reply
+  others. **Ctrl+G** signs without encrypting, and again takes it off. A reply
   to encrypted mail is encrypted when everyone has a key. Drafts of
   encrypted mail are stored on the server encrypted to you alone.
 - **Keys.** People's keys arrive by themselves in their mail's Autocrypt
   headers, and yours goes out in yours (`autocrypt = false` stops that).
-  **Ctrl+K › Look up keys** asks the recipients' own domains (WKD), then
-  keys.openpgp.org. **Import a PGP key…** takes a key file, yours or
+  While writing, **Ctrl+X › Look up keys** asks the recipients' own domains
+  (WKD), then keys.openpgp.org. **Import a PGP key…** takes a key file, yours or
   someone's, and a key attached to a message is added when you open it.
   **Export my PGP key** writes your public key to Downloads to share, and
   **Back up my PGP key…** writes your secret key locked with a passphrase.
@@ -313,8 +313,9 @@ palette, where you can run any action, jump to any folder, switch theme,
 open a link or attachment, or search all mail. Actions are grouped by what
 they're for; type and the best matches come first. An action that switches
 something says what's in effect now, beside its key: the theme, flat or
-threaded, text or HTML. **F1** lists every key, taken from your own
-bindings.
+threaded, text or HTML. While writing, **Ctrl+K** deletes to the end of the
+line and **Ctrl+X** opens the palette, with what applies to the draft.
+**F1** lists every key, taken from your own bindings.
 
 - **↑ ↓ PgUp PgDn** move · **Tab** next pane · **Enter** opens (a draft opens for editing)
 - **Type** to filter the list · **Esc** clears the filter or goes back
@@ -362,7 +363,13 @@ account and swaps its signature in.
   while you write.
 - **Ctrl+O** attaches a file · **Ctrl+S** saves a draft (drafts also save
   themselves while you type) · **Esc** closes and keeps the draft.
-- **Ctrl+L** encrypts with PGP; see [PGP](#pgp).
+- **Ctrl+L** encrypts with PGP, and **Ctrl+G** signs without encrypting; see
+  [PGP](#pgp).
+- **Ctrl+X** opens the command palette: everything the draft can do, your PGP
+  keys, and the looks.
+- **Ctrl+A** and **Ctrl+E** go to the start and end of the line; **Ctrl+K**
+  deletes from the cursor to the end, **Ctrl+U** to the start, and **Ctrl+W**
+  the word before it. **Ctrl+Z** in the text takes any of that back.
 - Recipients complete from people you've written to or heard from.
 - **F7** goes to the next misspelt word; see [Spelling](#spelling).
 

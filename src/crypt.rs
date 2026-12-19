@@ -1183,6 +1183,18 @@ mod tests {
         let (note, warn) = app.compose_pgp_note(c).unwrap();
         assert_eq!(note, "Encrypted to Jonas Weber and you · signed");
         assert!(!warn);
+
+        // Ctrl+L leaves it readable by all; Ctrl+G signs it all the same.
+        let mut ctrl = |c: char| {
+            let key = ratatui::crossterm::event::KeyCode::Char(c);
+            let ctrl = ratatui::crossterm::event::KeyModifiers::CONTROL;
+            app.on_key(ratatui::crossterm::event::KeyEvent::new(key, ctrl));
+            let c = app.compose.as_deref().unwrap();
+            (c.encrypt, c.sign, app.compose_pgp_note(c).map(|n| n.0))
+        };
+        assert_eq!(ctrl('l'), (false, false, None));
+        assert_eq!(ctrl('g'), (false, true, Some("Signed".into())));
+        assert_eq!(ctrl('g'), (false, false, None));
     }
 
     #[test]
