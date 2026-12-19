@@ -11,7 +11,8 @@ use crate::data::Unsubscribe;
 pub enum Confirmed {
     Unsubscribe(usize),
     RemoveAccount(usize),
-    DeleteOwnKey(String),
+    /// Which address's, and its fingerprint.
+    DeleteOwnKey(String, String),
 }
 
 /// "Are you sure?": what will happen, and the key that does it.
@@ -63,7 +64,7 @@ impl App {
                 match c.then {
                     Confirmed::Unsubscribe(id) => self.unsubscribe(id),
                     Confirmed::RemoveAccount(a) => self.remove_account(a),
-                    Confirmed::DeleteOwnKey(a) => self.delete_own_key(&a),
+                    Confirmed::DeleteOwnKey(a, fpr) => self.delete_own_key(&a, &fpr),
                 }
             }
             _ => {}

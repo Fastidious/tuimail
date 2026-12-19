@@ -380,7 +380,14 @@ fn key_list(
     let foot = r.bottom().saturating_sub(2);
     paint::hline(buf, r, r.x + 1, foot - 1, r.width - 2, g.rule, fg(p.rule));
     let mut x = r.x + 3;
-    for (key, what) in [("⌫", "remove"), ("Esc", "close")] {
+    let at = k.rows.get(k.sel);
+    let keys = [
+        ("Enter", "use this one", at.is_some_and(|r| r.spare)),
+        ("Ctrl+S", "back up", at.is_some_and(|r| r.mine.is_some())),
+        ("⌫", "remove", true),
+        ("Esc", "close", true),
+    ];
+    for (key, what, _) in keys.into_iter().filter(|k| k.2) {
         x = paint::put(buf, r, x, foot, key, fg(p.accent));
         x = paint::put(buf, r, x + 1, foot, what, fg(p.dim)) + 3;
     }

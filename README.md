@@ -253,6 +253,11 @@ or `~/.local/share/tuimail/keys`) with the keys of the people you write to.
   **PGP keys…** lists yours and everyone else's, with where each came from
   and when it was last seen; **⌫** removes one (yours asks first, as mail
   encrypted to it can't be read without it).
+- **Several keys of yours.** Importing another for the same address adds it
+  beside the ones you have, and they all open mail. One is in use: it signs,
+  your own copies are encrypted to it, and it's the one that goes out with
+  your mail. In **PGP keys…**, **Enter** puts another in use and **Ctrl+S**
+  backs up the one selected.
 
 ## Configuration
 

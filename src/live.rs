@@ -493,17 +493,22 @@ pub fn quarantine(path: &std::path::Path) {
 pub fn downloads_target(name: &str) -> Option<PathBuf> {
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let dir = home.join("Downloads");
-    let name = safe_name(name);
-    let base = std::path::Path::new(&name);
+    Some(free_name(&dir, &safe_name(name)))
+}
+
+/// Where to write a file by this name without writing over another: "name
+/// (1).ext" and so on.
+pub fn free_name(dir: &std::path::Path, name: &str) -> PathBuf {
+    let base = std::path::Path::new(name);
     let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let ext = base.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
-    let mut dest = dir.join(&name);
+    let mut dest = dir.join(name);
     let mut n = 1;
     while dest.exists() {
         dest = dir.join(format!("{stem} ({n}){ext}"));
         n += 1;
     }
-    Some(dest)
+    dest
 }
 
 /// What to do once a message's body arrives.

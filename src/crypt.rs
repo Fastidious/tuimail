@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 
 use ::pgp::composed::{SignedPublicKey, SignedSecretKey};
+use ::pgp::types::KeyDetails;
 
 use crate::account::keychain;
 use crate::app::{App, Overlay};
@@ -21,6 +22,17 @@ use crate::seal::{self, Found, How, Inner};
 pub struct Own {
     pub public: SignedPublicKey,
     pub secret: Option<SignedSecretKey>,
+}
+
+/// When a key was made.
+fn made(k: &SignedPublicKey) -> i64 {
+    k.primary_key.created_at().as_secs() as i64
+}
+
+/// What a key of yours is called in Downloads: by its own number, as an
+/// address can have several.
+fn key_file(address: &str, fpr: &str, what: &str) -> String {
+    format!("{address}-{}{what}.asc", &fpr[fpr.len().saturating_sub(8)..])
 }
 
 /// A message being opened, or opened.
@@ -41,10 +53,15 @@ type Found_ = Vec<(String, Result<Vec<SignedPublicKey>, String>)>;
 
 pub struct Crypt {
     pub ring: Keyring,
-    /// Your keys, by address in lower case.
-    pub own: HashMap<String, Own>,
-    /// Where your public keys are kept; None in memory only.
+    /// Your keys, by address in lower case, each with at least one. The
+    /// first is the one in use: it signs, your copies are encrypted to it,
+    /// and it's the one other people get. They all open mail.
+    pub own: HashMap<String, Vec<Own>>,
+    /// Where your public keys are kept; None in memory only. `<address>.asc`
+    /// is the one in use, and `<address>/<fingerprint>.asc` each of them.
     own_dir: Option<PathBuf>,
+    /// Where their secret halves are.
+    chain: Chain,
     pub opened: HashMap<usize, Sealed>,
     pub lookup: Option<Receiver<Found_>>,
     /// The demo mailbox's mail as a server would send it.
@@ -62,9 +79,66 @@ impl Default for Crypt {
     }
 }
 
-/// The keychain entry holding an address's secret key.
-pub fn keychain_name(address: &str) -> String {
+/// The system keychain, or what stands in for it in tests.
+#[derive(Clone, Copy)]
+struct Chain {
+    get: fn(&str) -> Result<String, String>,
+    set: fn(&str, &str) -> Result<(), String>,
+    delete: fn(&str) -> Result<(), String>,
+}
+
+impl Chain {
+    const SYSTEM: Chain = Chain { get: keychain::get, set: keychain::set, delete: keychain::delete };
+
+    /// The secret half of the key with this fingerprint.
+    fn secret(&self, address: &str, fpr: &str) -> Result<SignedSecretKey, String> {
+        let read = |name: &str| {
+            let k = (self.get)(name).and_then(|s| op::read_secret(s.as_bytes(), ""))?;
+            if op::fingerprint(&k.primary_key) == fpr { Ok(k) } else { Err("the keychain has another one".to_string()) }
+        };
+        read(&entry(address, fpr))
+            .or_else(|e| read(&only_entry(address)).map_err(|old| if absent(&e) { old } else { e }))
+    }
+
+    fn forget(&self, address: &str, fpr: &str) -> Result<(), String> {
+        (self.delete)(&entry(address, fpr))?;
+        let old = only_entry(address);
+        match (self.get)(&old) {
+            Ok(s) if op::read_secret(s.as_bytes(), "").is_ok_and(|k| op::fingerprint(&k.primary_key) == fpr) => {
+                (self.delete)(&old)
+            }
+            Err(e) if !absent(&e) => Err(e),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The keychain entry holding one of your secret keys. Each has its own, so
+/// keeping one never costs you another.
+fn entry(address: &str, fpr: &str) -> String {
+    format!("{address} (PGP {fpr})")
+}
+
+/// Where versions before 0.2.2 kept the only key an address could have.
+/// It's read from there still.
+fn only_entry(address: &str) -> String {
     format!("{address} (PGP)")
+}
+
+/// Whether the keychain said it has no such entry, rather than that it
+/// couldn't look.
+fn absent(e: &str) -> bool {
+    e.starts_with("no password saved")
+}
+
+/// Off the screen's thread: some keychains run a runtime of their own.
+fn aside(f: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    std::thread::spawn(f).join().unwrap_or_else(|_| Err("the keychain stopped".into()))
+}
+
+/// The end of a fingerprint, as keys are told apart on screen.
+fn id(fpr: &str) -> String {
+    op::spaced(&fpr[fpr.len().saturating_sub(16)..])
 }
 
 /// The keys window: yours first, then everyone else's.
@@ -79,6 +153,8 @@ pub struct KeyRow {
     pub who: String,
     pub fpr: String,
     pub detail: String,
+    /// One of yours that could be put in use instead of the one that is.
+    pub spare: bool,
 }
 
 /// A passphrase being asked for, and what it's for.
@@ -91,8 +167,8 @@ pub struct Ask {
 }
 
 pub enum Then {
-    /// A backup of this address's key: first the passphrase, then again.
-    Backup { address: String, first: Option<String> },
+    /// A backup of this key of yours: first the passphrase, then again.
+    Backup { address: String, fpr: String, first: Option<String> },
     /// A locked secret key in this file.
     Unlock { path: PathBuf },
 }
@@ -103,6 +179,7 @@ impl Crypt {
             ring: Keyring::memory(),
             own: HashMap::new(),
             own_dir: None,
+            chain: Chain::SYSTEM,
             opened: HashMap::new(),
             lookup: None,
             demo_raw: HashMap::new(),
@@ -117,18 +194,38 @@ impl Crypt {
         let mut c = Crypt::memory();
         c.ring = Keyring::open(dir.join("keys"));
         let own_dir = dir.join("keys").join("own");
-        if let Ok(entries) = std::fs::read_dir(&own_dir) {
-            for e in entries.flatten() {
-                if let Ok(bytes) = std::fs::read(e.path())
-                    && let Ok(keys) = op::read_public(&bytes)
-                {
-                    for k in keys {
-                        for a in op::addresses(&k) {
-                            c.own.insert(a, Own { public: k.clone(), secret: None });
-                        }
+        let files = |dir: &Path| -> Vec<(String, PathBuf)> {
+            let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+            entries.map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect()
+        };
+        let read = |path: &Path| std::fs::read(path).ok().and_then(|b| op::read_public(&b).ok()).unwrap_or_default();
+        let mut used = HashMap::new();
+        for (name, path) in files(&own_dir) {
+            let (address, found) = match name.strip_suffix(".asc") {
+                Some(address) if path.is_file() => {
+                    let found = read(&path);
+                    if let Some(k) = found.first() {
+                        used.insert(address.to_lowercase(), op::fingerprint(k));
                     }
+                    (address, found)
+                }
+                _ => (name.as_str(), files(&path).iter().flat_map(|(_, p)| read(p)).collect()),
+            };
+            let keys = c.own.entry(address.to_lowercase()).or_default();
+            for public in found {
+                let fpr = op::fingerprint(&public);
+                if keys.iter().all(|o| op::fingerprint(&o.public) != fpr) {
+                    keys.push(Own { public, secret: None });
                 }
             }
+        }
+        c.own.retain(|_, keys| !keys.is_empty());
+        for (address, keys) in c.own.iter_mut() {
+            // The one in use leads; the others go by age, newest first.
+            keys.sort_by_key(|o| {
+                let leads = used.get(address) == Some(&op::fingerprint(&o.public));
+                (!leads, std::cmp::Reverse(made(&o.public)))
+            });
         }
         c.own_dir = Some(own_dir);
         c
@@ -138,34 +235,132 @@ impl Crypt {
     /// is taken over: a keychain may want to ask.
     pub fn unlock(&mut self) -> Vec<String> {
         let mut problems = Vec::new();
-        for (address, own) in self.own.iter_mut() {
-            match keychain::get(&keychain_name(address)).and_then(|s| op::read_secret(s.as_bytes(), "")) {
-                Ok(k) if op::fingerprint(&k.primary_key) == op::fingerprint(&own.public) => own.secret = Some(k),
-                Ok(_) => problems.push(format!("{address}: the PGP key in the keychain isn't the one tuimail has")),
-                Err(e) => problems.push(format!("{address}: couldn't read your PGP key ({e})")),
+        for (address, own) in self.own.iter_mut().flat_map(|(a, keys)| keys.iter_mut().map(move |o| (a, o))) {
+            let fpr = op::fingerprint(&own.public);
+            match self.chain.secret(address, &fpr) {
+                Ok(k) => own.secret = Some(k),
+                Err(e) => problems.push(format!("{address}: couldn't read your PGP key {} ({e})", id(&fpr))),
             }
         }
         problems
     }
 
+    /// The key in use for an address.
+    fn in_use(&self, address: &str) -> Option<&Own> {
+        self.own.get(&address.to_lowercase())?.first()
+    }
+
+    fn find(&self, address: &str, fpr: &str) -> Option<usize> {
+        self.own.get(address)?.iter().position(|o| op::fingerprint(&o.public) == fpr)
+    }
+
+    /// The file of the key in use, and of any one of an address's keys.
+    fn files(&self, address: &str, fpr: &str) -> Result<(PathBuf, PathBuf), String> {
+        let dir = self.own_dir.as_ref().ok_or("there's no data folder")?;
+        let each = dir.join(address);
+        std::fs::create_dir_all(&each).map_err(|e| e.to_string())?;
+        Ok((dir.join(format!("{address}.asc")), each.join(format!("{fpr}.asc"))))
+    }
+
+    /// Take in a secret key of yours: the secret half to the keychain, the
+    /// public half beside the other keys, if this is `real`. An address's
+    /// first key is the one in use; another joins it and takes no one's
+    /// place.
+    fn keep(&mut self, address: &str, key: SignedSecretKey, real: bool) -> Result<(), String> {
+        let public = key.to_public_key();
+        let fpr = op::fingerprint(&public);
+        let at = self.find(address, &fpr);
+        if real {
+            let (chain, name, armored) = (self.chain, entry(address, &fpr), op::armor_secret(&key));
+            aside(move || (chain.set)(&name, &armored))
+                .map_err(|e| format!("Couldn't keep the key in the keychain: {e}"))?;
+            let (used, each) = self.files(address, &fpr)?;
+            let armored = op::armor_public(&public);
+            op::write_private(&each, armored.as_bytes())?;
+            if at == Some(0) || !self.own.contains_key(address) {
+                op::write_private(&used, armored.as_bytes())?;
+            }
+        }
+        let own = Own { public, secret: Some(key) };
+        let keys = self.own.entry(address.to_string()).or_default();
+        match at {
+            Some(i) => keys[i] = own,
+            None => keys.push(own),
+        }
+        // What couldn't be opened before might be now.
+        self.opened.retain(|_, s| !matches!(s, Sealed::Failed(_)));
+        Ok(())
+    }
+
+    /// Sign with this one of an address's keys from now on.
+    fn put_in_use(&mut self, address: &str, fpr: &str, real: bool) -> Result<(), String> {
+        let at = self.find(address, fpr).ok_or("that key is gone")?;
+        let keys = &self.own[address];
+        if real && at > 0 {
+            // One from before 0.2.2 has no file but that of the key in use.
+            let (used, each) = self.files(address, &op::fingerprint(&keys[0].public))?;
+            op::write_private(&each, op::armor_public(&keys[0].public).as_bytes())?;
+            op::write_private(&used, op::armor_public(&keys[at].public).as_bytes())?;
+        }
+        if let Some(keys) = self.own.get_mut(address) {
+            keys[..=at].rotate_right(1);
+        }
+        Ok(())
+    }
+
+    /// The key to use if this one goes: the next that can sign.
+    fn heir(&self, address: &str, fpr: &str) -> Option<String> {
+        let keys = self.own.get(address)?;
+        if op::fingerprint(&keys[0].public) != fpr {
+            return None;
+        }
+        let next = keys[1..].iter().find(|o| o.secret.is_some()).or(keys.get(1))?;
+        Some(op::fingerprint(&next.public))
+    }
+
+    /// One of your keys, gone for good: from the keychain and the data folder.
+    fn discard(&mut self, address: &str, fpr: &str, real: bool) -> Result<(), String> {
+        if let Some(next) = self.heir(address, fpr) {
+            self.put_in_use(address, &next, real)?;
+        }
+        let Some(at) = self.find(address, fpr) else { return Ok(()) };
+        if real {
+            let (chain, a, f) = (self.chain, address.to_string(), fpr.to_string());
+            aside(move || chain.forget(&a, &f)).map_err(|e| format!("Couldn't delete it from the keychain: {e}"))?;
+            let (used, each) = self.files(address, fpr)?;
+            let _ = std::fs::remove_file(&each);
+            if self.own[address].len() == 1 {
+                let _ = std::fs::remove_file(used);
+                let _ = each.parent().map(std::fs::remove_dir);
+            }
+        }
+        if let Some(keys) = self.own.get_mut(address) {
+            keys.remove(at);
+            if keys.is_empty() {
+                self.own.remove(address);
+            }
+        }
+        Ok(())
+    }
+
     fn own_publics(&self) -> Vec<SignedPublicKey> {
-        let mut v: Vec<SignedPublicKey> = self.own.values().map(|o| o.public.clone()).collect();
+        let mut v: Vec<SignedPublicKey> = self.own.values().flatten().map(|o| o.public.clone()).collect();
         v.dedup_by_key(|k| op::fingerprint(k));
         v
     }
 
     fn secrets(&self) -> Vec<&SignedSecretKey> {
-        self.own.values().filter_map(|o| o.secret.as_ref()).collect()
+        self.own.values().flatten().filter_map(|o| o.secret.as_ref()).collect()
     }
 
     pub fn secret_for(&self, address: &str) -> Option<&SignedSecretKey> {
-        self.own.get(&address.to_lowercase()).and_then(|o| o.secret.as_ref())
+        self.in_use(address).and_then(|o| o.secret.as_ref())
     }
 
     /// A key to encrypt to: someone else's, or one of yours.
     pub fn key_for(&self, address: &str) -> Option<SignedPublicKey> {
         let a = address.to_lowercase();
-        self.own.get(&a).map(|o| o.public.clone()).or_else(|| self.ring.for_address(&a).cloned())
+        self.in_use(&a).map(|o| o.public.clone()).or_else(|| self.ring.for_address(&a).cloned())
     }
 
     /// Open a whole message (PGP/MIME) as it came from the server.
@@ -532,31 +727,11 @@ impl App {
             Ok(k) => k,
             Err(e) => return self.warn(format!("Couldn't make a key: {e}")),
         };
-        if let Err(e) = self.keep_own(&address, key.clone()) {
+        let fpr = op::fingerprint(&key.primary_key);
+        if let Err(e) = self.crypt.keep(&address, key, self.is_remote_world()) {
             return self.warn(e);
         }
-        let fpr = op::fingerprint(&key.primary_key);
-        self.toast(format!("Made a PGP key for {address} · {}", op::spaced(&fpr[fpr.len() - 16..])));
-    }
-
-    /// Keep a secret key of yours: the secret half in the keychain, the
-    /// public half beside the other keys.
-    fn keep_own(&mut self, address: &str, key: SignedSecretKey) -> Result<(), String> {
-        let public = key.to_public_key();
-        if self.is_remote_world() {
-            // On its own thread: some keychains run a runtime of their own.
-            let (name, armored) = (keychain_name(address), op::armor_secret(&key));
-            std::thread::spawn(move || keychain::set(&name, &armored))
-                .join()
-                .unwrap_or_else(|_| Err("the keychain stopped".into()))
-                .map_err(|e| format!("Couldn't keep the key in the keychain: {e}"))?;
-            if let Some(dir) = &self.crypt.own_dir {
-                std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-                op::write_private(&dir.join(format!("{address}.asc")), op::armor_public(&public).as_bytes())?;
-            }
-        }
-        self.crypt.own.insert(address.to_string(), Own { public, secret: Some(key) });
-        Ok(())
+        self.toast(format!("Made a PGP key for {address} · {}", id(&fpr)));
     }
 
     /// Real keychains and files, rather than the demo mailbox, tests and
@@ -567,11 +742,11 @@ impl App {
 
     pub fn export_key(&mut self) {
         let address = self.store.accounts[self.pgp_account()].address.to_lowercase();
-        let Some(own) = self.crypt.own.get(&address) else {
+        let Some(own) = self.crypt.in_use(&address) else {
             return self.toast(format!("No PGP key for {address} yet · Ctrl+K › Make a PGP key"));
         };
         let text = op::armor_public(&own.public);
-        match self.write_download(&format!("{address}.asc"), text.as_bytes()) {
+        match self.write_download(&key_file(&address, &op::fingerprint(&own.public), ""), text.as_bytes()) {
             Ok(path) => self.toast(format!("Your public key is in {} · share it freely", path.display())),
             Err(e) => self.warn(format!("Couldn't write the key: {e}")),
         }
@@ -579,15 +754,20 @@ impl App {
 
     pub fn backup_key(&mut self) {
         let address = self.store.accounts[self.pgp_account()].address.to_lowercase();
-        if self.crypt.secret_for(&address).is_none() {
+        let Some(k) = self.crypt.secret_for(&address) else {
             return self.toast(format!("No PGP key for {address} to back up"));
-        }
+        };
+        let fpr = op::fingerprint(&k.primary_key);
+        self.ask_backup(address, fpr);
+    }
+
+    fn ask_backup(&mut self, address: String, fpr: String) {
         self.overlay = Some(Overlay::Ask(Box::new(Ask {
-            title: "Back up your PGP key".into(),
+            title: format!("Back up your PGP key {}", id(&fpr)),
             prompt: "A passphrase to lock the backup with".into(),
             input: Default::default(),
             error: None,
-            then: Then::Backup { address, first: None },
+            then: Then::Backup { address, fpr, first: None },
         })));
     }
 
@@ -595,7 +775,8 @@ impl App {
         let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("no home folder")?;
         let dir = home.join("Downloads");
         let dir = if dir.is_dir() { dir } else { home };
-        let path = dir.join(name);
+        // Never over what's there: it may be the backup of another key.
+        let path = crate::live::free_name(&dir, name);
         if crate::app::STAY_INSIDE.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(path);
         }
@@ -658,10 +839,17 @@ impl App {
         else {
             return self.warn(format!("That key is for {}, which isn't one of your accounts", addrs.join(", ")));
         };
-        match self.keep_own(&address, k) {
-            Ok(()) => self.toast(format!("Your PGP key for {address} is ready")),
-            Err(e) => self.warn(e),
+        let fpr = op::fingerprint(&public);
+        let had = self.crypt.find(&address, &fpr).is_some();
+        if let Err(e) = self.crypt.keep(&address, k, self.is_remote_world()) {
+            return self.warn(e);
         }
+        if self.crypt.own[&address].len() == 1 {
+            return self.toast(format!("Your PGP key for {address} is ready"));
+        }
+        // It joins the others: show them, to see which is in use.
+        self.show_keys(&fpr);
+        self.toast(if had { "You had that key already" } else { "Added to your PGP keys" });
     }
 
     pub fn key_ask(&mut self, ev: &ratatui::crossterm::event::KeyEvent) {
@@ -672,36 +860,38 @@ impl App {
             KeyCode::Enter => {
                 let typed = a.input.text();
                 match &mut a.then {
-                    Then::Backup { address, first: None } => {
+                    Then::Backup { address, fpr, first: None } => {
                         if typed.chars().count() < 8 {
                             a.error = Some("At least 8 characters, please".into());
                             return;
                         }
-                        let address = address.clone();
-                        a.then = Then::Backup { address, first: Some(typed) };
+                        let (address, fpr) = (address.clone(), fpr.clone());
+                        a.then = Then::Backup { address, fpr, first: Some(typed) };
                         a.prompt = "The same passphrase again".into();
                         a.input = Default::default();
                         a.error = None;
                     }
-                    Then::Backup { address, first: Some(first) } => {
+                    Then::Backup { address, fpr, first: Some(first) } => {
                         if *first != typed {
                             a.error = Some("Those don't match; start again".into());
-                            let address = address.clone();
-                            a.then = Then::Backup { address, first: None };
+                            let (address, fpr) = (address.clone(), fpr.clone());
+                            a.then = Then::Backup { address, fpr, first: None };
                             a.prompt = "A passphrase to lock the backup with".into();
                             a.input = Default::default();
                             return;
                         }
-                        let address = address.clone();
+                        let (address, fpr) = (address.clone(), fpr.clone());
                         self.overlay = None;
-                        let Some(k) = self.crypt.secret_for(&address) else { return };
+                        let at = self.crypt.find(&address, &fpr);
+                        let Some(k) = at.and_then(|i| self.crypt.own[&address][i].secret.as_ref()) else { return };
                         match op::locked_backup(k, &typed) {
-                            Ok(text) => match self.write_download(&format!("{address}-secret.asc"), text.as_bytes()) {
-                                Ok(p) => {
-                                    self.toast(format!("Backup in {} · keep it and the passphrase safe", p.display()))
+                            Ok(text) => {
+                                match self.write_download(&key_file(&address, &fpr, "-secret"), text.as_bytes()) {
+                                    Ok(p) => self
+                                        .toast(format!("Backup in {} · keep it and the passphrase safe", p.display())),
+                                    Err(e) => self.warn(format!("Couldn't write the backup: {e}")),
                                 }
-                                Err(e) => self.warn(format!("Couldn't write the backup: {e}")),
-                            },
+                            }
                             Err(e) => self.warn(format!("Couldn't make the backup: {e}")),
                         }
                     }
@@ -729,19 +919,24 @@ impl App {
 
     fn key_rows(&self) -> Vec<KeyRow> {
         let mut rows = Vec::new();
-        let mut own: Vec<(&String, &Own)> = self.crypt.own.iter().collect();
+        let mut own: Vec<(&String, &Vec<Own>)> = self.crypt.own.iter().collect();
         own.sort_by_key(|(a, _)| a.to_string());
-        for (address, o) in own {
-            let detail = if o.secret.is_some() {
-                "yours · its secret half is in the keychain"
-            } else {
-                "yours · its secret half couldn't be read"
+        for (address, n, o) in own.iter().flat_map(|(a, keys)| keys.iter().enumerate().map(move |(n, o)| (a, n, o))) {
+            let what = match (n, self.crypt.own[*address].len()) {
+                _ if o.secret.is_none() => "yours · its secret half couldn't be read",
+                (0, 1) => "yours · its secret half is in the keychain",
+                (0, _) => "yours, in use · it signs, and goes with your mail",
+                _ => "yours · opens mail encrypted to it",
             };
+            let made = chrono::DateTime::from_timestamp(made(&o.public), 0)
+                .map(|d| d.with_timezone(&chrono::Local).format(" · made %-d %b %Y").to_string())
+                .unwrap_or_default();
             rows.push(KeyRow {
-                mine: Some(address.clone()),
-                who: address.clone(),
+                mine: Some(address.to_string()),
+                who: address.to_string(),
                 fpr: op::fingerprint(&o.public),
-                detail: detail.into(),
+                detail: format!("{what}{made}"),
+                spare: n > 0 && o.secret.is_some(),
             });
         }
         let mut others: Vec<KeyRow> = self
@@ -764,7 +959,7 @@ impl App {
                     Some((Origin::Autocrypt, _)) => "from their mail".into(),
                     _ => "added by you".into(),
                 };
-                KeyRow { mine: None, who, fpr, detail }
+                KeyRow { mine: None, who, fpr, detail, spare: false }
             })
             .collect();
         others.sort_by_key(|r| r.who.to_lowercase());
@@ -780,6 +975,14 @@ impl App {
         self.overlay = Some(Overlay::Keys(KeyList { rows, sel: 0 }));
     }
 
+    /// The keys window as things are now, on this key if it's there.
+    fn show_keys(&mut self, fpr: &str) {
+        let was = if let Some(Overlay::Keys(k)) = &self.overlay { k.sel } else { 0 };
+        let rows = self.key_rows();
+        let sel = rows.iter().position(|r| r.fpr == fpr).unwrap_or(was.min(rows.len().saturating_sub(1)));
+        self.overlay = (!rows.is_empty()).then_some(Overlay::Keys(KeyList { rows, sel }));
+    }
+
     pub fn key_keys(&mut self, ev: &ratatui::crossterm::event::KeyEvent) {
         use ratatui::crossterm::event::KeyCode;
         let Some(Overlay::Keys(k)) = self.overlay.as_mut() else { return };
@@ -787,29 +990,48 @@ impl App {
             KeyCode::Esc => self.overlay = None,
             KeyCode::Up => k.sel = k.sel.saturating_sub(1),
             KeyCode::Down => k.sel = (k.sel + 1).min(k.rows.len().saturating_sub(1)),
+            KeyCode::Enter => {
+                let Some(row) = k.rows.get(k.sel).filter(|r| r.spare) else { return };
+                let (Some(address), fpr) = (row.mine.clone(), row.fpr.clone()) else { return };
+                if let Err(e) = self.crypt.put_in_use(&address, &fpr, self.is_remote_world()) {
+                    return self.warn(format!("Couldn't change to that key: {e}"));
+                }
+                self.show_keys(&fpr);
+                self.toast(format!("{} signs for {address} from now on", id(&fpr)));
+            }
+            KeyCode::Char('s') if ev.modifiers.contains(ratatui::crossterm::event::KeyModifiers::CONTROL) => {
+                let Some(row) = k.rows.get(k.sel) else { return };
+                let (Some(address), fpr) = (row.mine.clone(), row.fpr.clone()) else { return };
+                let at = self.crypt.find(&address, &fpr);
+                if at.is_none_or(|i| self.crypt.own[&address][i].secret.is_none()) {
+                    return self.warn("Its secret half couldn't be read, so there's nothing to back up");
+                }
+                self.ask_backup(address, fpr);
+            }
             KeyCode::Backspace | KeyCode::Delete => {
                 let Some(row) = k.rows.get(k.sel) else { return };
+                let (fpr, who) = (row.fpr.clone(), row.who.clone());
                 match row.mine.clone() {
                     Some(address) => {
-                        let backed = "Mail encrypted to it can't be read any more, here or anywhere, unless you have \
-                                      a backup of it (Ctrl+K › Back up my PGP key… first).";
+                        let mut lines = vec![
+                            format!("Delete your PGP key {} for {address}?", id(&fpr)),
+                            "Mail encrypted to it can't be read any more, here or anywhere, unless you have a backup \
+                             of it. Esc goes back, and Ctrl+S there makes one."
+                                .into(),
+                        ];
+                        if let Some(next) = self.crypt.heir(&address, &fpr) {
+                            lines.push(format!("{} signs from then on.", id(&next)));
+                        }
                         self.overlay = Some(Overlay::Confirm(Box::new(crate::lists::Confirm {
                             title: "Delete your PGP key".into(),
-                            lines: vec![format!("Delete your PGP key for {address}?"), backed.into()],
+                            lines,
                             yes: "Enter delete it".into(),
-                            then: crate::lists::Confirmed::DeleteOwnKey(address),
+                            then: crate::lists::Confirmed::DeleteOwnKey(address, fpr),
                         })));
                     }
                     None => {
-                        let (fpr, who) = (row.fpr.clone(), row.who.clone());
                         self.crypt.ring.remove(&fpr);
-                        let rows = self.key_rows();
-                        if rows.is_empty() {
-                            self.overlay = None;
-                        } else if let Some(Overlay::Keys(k)) = self.overlay.as_mut() {
-                            k.sel = k.sel.min(rows.len() - 1);
-                            k.rows = rows;
-                        }
+                        self.show_keys(&fpr);
                         self.toast(format!("Removed {who}'s key"));
                     }
                 }
@@ -818,22 +1040,11 @@ impl App {
         }
     }
 
-    /// Your key, gone: from the keychain and the data folder.
-    pub fn delete_own_key(&mut self, address: &str) {
-        if self.is_remote_world() {
-            let name = keychain_name(address);
-            let r = std::thread::spawn(move || keychain::delete(&name))
-                .join()
-                .unwrap_or_else(|_| Err("the keychain stopped".into()));
-            if let Err(e) = r {
-                return self.warn(format!("Couldn't delete it from the keychain: {e}"));
-            }
-            if let Some(dir) = &self.crypt.own_dir {
-                let _ = std::fs::remove_file(dir.join(format!("{address}.asc")));
-            }
+    pub fn delete_own_key(&mut self, address: &str, fpr: &str) {
+        match self.crypt.discard(address, fpr, self.is_remote_world()) {
+            Ok(()) => self.toast(format!("Deleted your PGP key {} for {address}", id(fpr))),
+            Err(e) => self.warn(e),
         }
-        self.crypt.own.remove(address);
-        self.toast(format!("Deleted your PGP key for {address}"));
     }
 
     // ── writing ─────────────────────────────────────────────────────────
@@ -941,7 +1152,7 @@ impl App {
     ) -> Result<Vec<u8>, String> {
         let address = self.store.accounts[account].address.to_lowercase();
         let secret = self.crypt.secret_for(&address);
-        let mine = self.crypt.own.get(&address).map(|o| o.public.clone());
+        let mine = self.crypt.in_use(&address).map(|o| o.public.clone());
         let autocrypt =
             (self.settings.autocrypt && !draft).then(|| mine.as_ref().map(|k| op::autocrypt(&address, k))).flatten();
         if !encrypt && !sign {
@@ -1085,7 +1296,7 @@ pub fn demo(app: &mut App) {
         }
     }
     let _ = app.crypt.ring.add(vec![theirs.to_public_key()], Origin::Autocrypt, m.date.timestamp());
-    app.crypt.own.insert(my_addr.clone(), Own { public: mine.to_public_key(), secret: Some(mine.clone()) });
+    app.crypt.own.insert(my_addr.clone(), vec![Own { public: mine.to_public_key(), secret: Some(mine.clone()) }]);
     let o = crate::mime::Outgoing {
         from: &m.from,
         to: &m.to,
@@ -1217,7 +1428,7 @@ mod tests {
             date: chrono::Local::now(),
             attachments: vec![],
         };
-        let me = app.crypt.own.values().next().unwrap().public.clone();
+        let me = app.crypt.own.values().next().unwrap()[0].public.clone();
         let raw = seal::build(&o, How::Sign(&mallory), None).unwrap();
         app.crypt.demo_raw.insert(id, raw);
         app.store.messages[id].attachments[0].mime = "application/pgp-signature".into();
@@ -1253,7 +1464,7 @@ mod tests {
         let account = 0;
         let me = app.store.accounts[account].address.clone();
         let mine = op::generate("Me", &me).unwrap();
-        app.crypt.own.insert(me.to_lowercase(), Own { public: mine.to_public_key(), secret: Some(mine.clone()) });
+        app.crypt.keep(&me.to_lowercase(), mine.clone(), false).unwrap();
         let ada = op::generate("Ada", "ada@lindqvist.example").unwrap();
         let bo = op::generate("Bo", "bo@example.org").unwrap();
         app.crypt.ring.add(vec![ada.to_public_key()], Origin::Added, 0).unwrap();
@@ -1353,7 +1564,7 @@ mod tests {
         let mut app = crate::app::tests::app();
         let me = app.store.accounts[0].address.clone();
         let mine = op::generate("Me", &me).unwrap();
-        app.crypt.own.insert(me.to_lowercase(), Own { public: mine.to_public_key(), secret: Some(mine.clone()) });
+        app.crypt.keep(&me.to_lowercase(), mine.clone(), false).unwrap();
         let pubkey = mine.to_public_key();
         let armored = op::encrypt(b"the gate code is 4471".to_vec(), &[&pubkey], &[], None).unwrap();
         let body = format!("Hi,\n\n{armored}\n\nA.");
@@ -1384,6 +1595,192 @@ mod tests {
         assert!(!is_key(&a("signature.asc", "application/pgp-signature")));
         assert!(!is_key(&a("encrypted.asc", "application/octet-stream")));
         assert!(!is_key(&a("photo.jpg", "image/jpeg")));
+    }
+
+    /// A keychain for tests, with the names of its entries to look at.
+    static SAFE: std::sync::Mutex<std::collections::BTreeMap<String, String>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+    fn safe() -> Chain {
+        Chain {
+            get: |a| SAFE.lock().unwrap().get(a).cloned().ok_or(format!("no password saved for {a}")),
+            set: |a, s| {
+                if a.starts_with("locked@") {
+                    return Err("keychain: it's locked".into());
+                }
+                SAFE.lock().unwrap().insert(a.into(), s.into());
+                Ok(())
+            },
+            delete: |a| {
+                SAFE.lock().unwrap().remove(a);
+                Ok(())
+            },
+        }
+    }
+
+    /// Two keys for one address, kept, changed over, read back and deleted,
+    /// starting from the one key an older version kept.
+    fn two_keys_one_address(chain: Chain, me: &str) {
+        let dir = std::env::temp_dir().join(format!("tuimail-own-{me}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let own = dir.join("keys").join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        let (old, new) = (op::generate("Me", me).unwrap(), op::generate("Me", me).unwrap());
+        let (f_old, f_new) = (op::fingerprint(&old.primary_key), op::fingerprint(&new.primary_key));
+        // As 0.2.1 left it.
+        std::fs::write(own.join(format!("{me}.asc")), op::armor_public(&old.to_public_key())).unwrap();
+        let (name, armored) = (only_entry(me), op::armor_secret(&old));
+        aside(move || (chain.set)(&name, &armored)).unwrap();
+
+        let again = || {
+            let mut c = Crypt::open(dir.clone());
+            c.chain = chain;
+            let (c, problems) = std::thread::spawn(move || {
+                let problems = c.unlock();
+                (c, problems)
+            })
+            .join()
+            .unwrap();
+            assert!(problems.is_empty(), "{problems:?}");
+            c
+        };
+        let order = |c: &Crypt| -> Vec<String> {
+            c.own.get(me).map(|k| k.iter().map(|o| op::fingerprint(&o.public)).collect()).unwrap_or_default()
+        };
+        let signs = |c: &Crypt| c.secret_for(me).map(|k| op::fingerprint(&k.primary_key));
+        let opens = |c: &Crypt| {
+            for k in [&old, &new] {
+                let k = k.to_public_key();
+                for (to, hidden) in [(vec![&k], vec![]), (vec![], vec![&k])] {
+                    let sealed = op::encrypt(b"four".to_vec(), &to, &hidden, None).unwrap();
+                    assert!(matches!(c.unseal_text(&sealed), Some(Sealed::Open(u)) if u.inner.text.contains("four")));
+                }
+            }
+        };
+
+        let mut c = again();
+        assert_eq!((order(&c), signs(&c)), (vec![f_old.clone()], Some(f_old.clone())));
+        // Another joins it, and takes nothing away.
+        c.keep(me, new.clone(), true).unwrap();
+        for c in [&c, &again()] {
+            assert_eq!((order(c), signs(c)), (vec![f_old.clone(), f_new.clone()], Some(f_old.clone())));
+            opens(c);
+        }
+        // Changed over, and back, and over again.
+        for f in [&f_new, &f_old, &f_new] {
+            c.put_in_use(me, f, true).unwrap();
+            for c in [&c, &again()] {
+                assert_eq!((order(c).len(), signs(c)), (2, Some(f.clone())));
+                opens(c);
+            }
+        }
+        // The same one again is still one.
+        c.keep(me, new.clone(), true).unwrap();
+        assert_eq!(order(&again()), [f_new.clone(), f_old.clone()]);
+        // Without the one in use, the other takes over.
+        assert_eq!(c.heir(me, &f_new), Some(f_old.clone()));
+        c.discard(me, &f_new, true).unwrap();
+        for c in [&c, &again()] {
+            assert_eq!((order(c), signs(c)), (vec![f_old.clone()], Some(f_old.clone())));
+        }
+        c.discard(me, &f_old, true).unwrap();
+        assert!(order(&c).is_empty() && order(&again()).is_empty());
+        assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+        for name in [only_entry(me), entry(me, &f_old), entry(me, &f_new)] {
+            assert!(std::thread::spawn(move || (chain.get)(&name)).join().unwrap().is_err(), "nothing stays behind");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_address_can_have_several_keys() {
+        two_keys_one_address(safe(), &format!("two-{}@example.org", std::process::id()));
+        // A keychain that won't take one leaves things as they were.
+        let dir = std::env::temp_dir().join(format!("tuimail-own-locked-{}", std::process::id()));
+        let mut c = Crypt::open(dir.clone());
+        c.chain = safe();
+        let k = op::generate("Me", "locked@example.org").unwrap();
+        assert!(c.keep("locked@example.org", k, true).unwrap_err().contains("locked"));
+        assert!(c.own.is_empty() && !dir.exists());
+    }
+
+    /// The same with the Secret Service, in a throwaway container only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn an_address_can_have_several_keys_in_the_secret_service() {
+        if std::env::var("TUIMAIL_LINUX_CONTAINER").as_deref() == Ok("1") {
+            two_keys_one_address(Chain::SYSTEM, &format!("tuimail-test-{}@localhost", std::process::id()));
+        }
+    }
+
+    #[test]
+    fn importing_a_key_adds_it_and_you_choose() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let mut app = crate::app::tests::app();
+        let me = app.store.accounts[0].address.to_lowercase();
+        let (a, b) = (op::generate("Me", &me).unwrap(), op::generate("Me", &me).unwrap());
+        let (fa, fb) = (op::fingerprint(&a.primary_key), op::fingerprint(&b.primary_key));
+        app.import_key_bytes(op::armor_secret(&a).as_bytes(), None);
+        assert!(app.overlay.is_none() && app.toast.as_ref().unwrap().0.ends_with("is ready"));
+        // Mail to the second can't be opened, until it's here.
+        app.crypt.opened.insert(3, Sealed::Failed("it isn't encrypted to any key of yours".into()));
+        app.import_key_bytes(op::armor_secret(&b).as_bytes(), None);
+        assert!(!app.crypt.opened.contains_key(&3), "it's tried again");
+        let rows = |app: &App| match &app.overlay {
+            Some(Overlay::Keys(k)) => k.rows.iter().map(|r| (r.fpr.clone(), r.spare)).collect::<Vec<_>>(),
+            _ => panic!("the keys window is open"),
+        };
+        assert_eq!(rows(&app), [(fa.clone(), false), (fb.clone(), true)]);
+        let screen = crate::ui::tests::render_text(&mut app, 120, 40);
+        assert!(screen.contains("yours, in use") && screen.contains("opens mail encrypted to it"), "{screen}");
+        assert!(screen.contains("Enter use this one") && screen.contains("Ctrl+S back up"), "on the new one: {screen}");
+        let signer = |app: &App| op::fingerprint(&app.crypt.secret_for(&me).unwrap().primary_key);
+        assert_eq!(signer(&app), fa, "the first still signs");
+        // A click picks a row, no more.
+        let at = app.hits.overlay[1].0;
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: at.x + 4,
+            row: at.y,
+            modifiers: KeyModifiers::empty(),
+        });
+        assert_eq!(signer(&app), fa);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert_eq!(signer(&app), fb);
+        assert_eq!(rows(&app), [(fb.clone(), false), (fa.clone(), true)]);
+        // What goes out is the one in use: the header, the signature, your copy.
+        let from = Addr { name: "Me".into(), addr: me.clone() };
+        let raw = app.seal_message(&outgoing(&from, &[], &[]), 0, true, false, true).unwrap();
+        let Found::Encrypted(sealed) = seal::find(&raw) else { panic!("not encrypted") };
+        let keys = op::tests::Keys(vec![b.to_public_key()]);
+        assert!(op::decrypt(&sealed, &[&a], &keys).is_err());
+        assert!(matches!(op::decrypt(&sealed, &[&b], &keys).unwrap().verdict, Verdict::Good { .. }));
+        // A backup is of the key picked, and named for it.
+        app.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::empty()));
+        app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let Some(Overlay::Ask(ask)) = &app.overlay else { panic!("it asks for a passphrase") };
+        assert!(matches!(&ask.then, Then::Backup { fpr, .. } if *fpr == fa) && ask.title.ends_with(&id(&fa)));
+        assert_eq!(key_file(&me, &fa, "-secret"), format!("{me}-{}-secret.asc", &fa[32..]));
+        // Deleting the one in use says who takes over.
+        app.open_keys();
+        app.on_key(KeyEvent::new(KeyCode::Delete, KeyModifiers::empty()));
+        let Some(Overlay::Confirm(c)) = &app.overlay else { panic!("it asks") };
+        assert!(c.lines[0].contains(&id(&fb)) && c.lines[2].starts_with(&id(&fa)), "{:?}", c.lines);
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert_eq!((signer(&app), app.crypt.own[&me].len()), (fa, 1));
+    }
+
+    #[test]
+    fn a_download_never_takes_anothers_place() {
+        let dir = std::env::temp_dir().join(format!("tuimail-free-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for want in ["me-secret.asc", "me-secret (1).asc", "me-secret (2).asc"] {
+            let path = crate::live::free_name(&dir, "me-secret.asc");
+            assert_eq!(path, dir.join(want));
+            std::fs::write(path, "a key").unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -2472,7 +2472,8 @@ impl App {
                         Some(Overlay::Palette(p)) => p.sel = i,
                         Some(Overlay::Pick(p)) => p.sel = i,
                         Some(Overlay::Files(f)) => f.sel = i,
-                        Some(Overlay::Keys(k)) => k.sel = i,
+                        // Enter would change the key in use: too much for a click.
+                        Some(Overlay::Keys(k)) => return k.sel = i,
                         _ => {}
                     }
                     let enter = KeyEvent::new(KeyCode::Enter, none);
