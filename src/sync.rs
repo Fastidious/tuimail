@@ -728,9 +728,16 @@ fn build_plan(list: &[Listed], gmail_caps: bool) -> (Plan, bool) {
             role_of[i] = Some(r);
         }
     }
+    // Gmail keeps its own folders beside All Mail. One that isn't marked as
+    // anything (Chats) is still Gmail's, not a label of yours.
+    let own = list.iter().find(|l| gmail && has(l, "\\All")).and_then(|l| {
+        let end = l.path.rfind(l.delim.as_deref().filter(|d| !d.is_empty())?)?;
+        Some(&l.path[..=end])
+    });
     for (i, l) in list.iter().enumerate() {
         let (name, role) = match role_of[i] {
             Some("skip") => continue,
+            None if own.is_some_and(|o| l.path.starts_with(o)) => continue,
             Some(r) => (canonical(r, gmail).to_string(), r),
             None if gmail => (display_name(&l.path, l.delim.as_deref()), "label"),
             None => (display_name(&l.path, l.delim.as_deref()), "folder"),
@@ -866,6 +873,8 @@ struct Worker {
     rewrap_from: Option<i64>,
     /// Asked to look everywhere for new mail.
     refresh: bool,
+    /// Labels changed on another device: some may be new, or gone.
+    relist: bool,
     /// Mailboxes to sync soon (a change landed there).
     dirty: Vec<String>,
     /// Connections lost over a change, one after the other.
@@ -897,6 +906,7 @@ impl Worker {
             backfill_done: false,
             rewrap_from: Some(0),
             refresh: false,
+            relist: false,
             dirty: Vec::new(),
             lost: 0,
         }
@@ -1003,6 +1013,10 @@ impl Worker {
             self.run_ops(&mut s).await?;
             if std::mem::take(&mut self.refresh) {
                 self.sync_all(&mut s, false).await?;
+                continue;
+            }
+            if std::mem::take(&mut self.relist) {
+                self.plan(&mut s).await?;
                 continue;
             }
             if let Some(path) = self.dirty.pop() {
@@ -1222,8 +1236,21 @@ impl Worker {
                 delim: n.delimiter().map(str::to_string),
             })
             .collect();
+        // Every server has an INBOX, so an empty list is one that failed.
+        // Believing it would throw away all the mail kept here.
+        if listed.is_empty() {
+            crate::note!("account {}: the server listed no folders", self.index);
+            return if self.plan.folders.is_empty() {
+                Err(Fail::Net("the server didn't list its folders".into()))
+            } else {
+                Ok(())
+            };
+        }
         let (plan, gmail) = build_plan(&listed, self.caps.gmail);
         self.caps.gmail = gmail;
+        if plan.folders == self.plan.folders {
+            return Ok(());
+        }
         crate::note!(
             "account {}: {} folders, syncing {} · gmail={} condstore={} move={} uidplus={} idle={}",
             self.index,
@@ -1247,6 +1274,10 @@ impl Worker {
     // ── sync ────────────────────────────────────────────────────────────
 
     async fn sync_all(&mut self, s: &mut Session, first: bool) -> Result<(), Fail> {
+        // Folders and labels come and go on other devices too.
+        if !first {
+            self.plan(s).await?;
+        }
         let paths = self.plan.sync.clone();
         for path in &paths {
             if !first && *path != self.plan.primary && !self.changed(s, path).await? {
@@ -1420,6 +1451,15 @@ impl Worker {
                     let labels: Option<Vec<String>> =
                         f.gmail_labels().map(|l| l.iter().map(|s| s.to_string()).collect());
                     let labels_changed = labels.as_ref().is_some_and(|l| l.join("\u{1e}") != *old_labels);
+                    if labels_changed {
+                        // Not Gmail's own, like \\Inbox: those only say where
+                        // a message is.
+                        let yours = |l: &&str| !l.is_empty() && !l.starts_with('\\');
+                        let now: HashSet<&str> =
+                            labels.iter().flatten().map(String::as_str).filter(|l| yours(l)).collect();
+                        let before: HashSet<&str> = old_labels.split('\u{1e}').filter(yours).collect();
+                        self.relist |= now != before;
+                    }
                     if flags != old || labels_changed {
                         let role = labels
                             .as_ref()
@@ -2342,7 +2382,10 @@ mod tests {
             c.read_response().await.unwrap();
             let mut s = c.login("me", "pw").await.map_err(|e| e.0).unwrap();
             w.selected = None;
-            let end = w.run_ops(&mut s).await;
+            let mut end = w.run_ops(&mut s).await;
+            if end.is_ok() && std::mem::take(&mut w.refresh) {
+                end = w.sync_all(&mut s, false).await;
+            }
             drop(s);
             (srv.await.unwrap(), end)
         })
@@ -2392,6 +2435,58 @@ mod tests {
         assert!(told.iter().all(|(_, e)| e.is_none()));
         assert!(keys.iter().all(|k| w.cache.message(*k).unwrap().unwrap().has_flag("\\Seen")));
         assert!(w.cache.unsent("me@gmail.com").unwrap().is_empty());
+    }
+
+    #[test]
+    fn labels_come_and_go_without_connecting_again() {
+        let (mut w, ops, events, _) = gmail_worker(1);
+        // Refresh against a Gmail with these labels, the first on its only
+        // message: the labels the UI is told of, if it's told.
+        let mut refresh = |labels: &[&str], listed: bool| {
+            let on_it = labels.first().map(|l| format!("\"{l}\"")).unwrap_or_default();
+            let mut list = String::new();
+            if listed {
+                let own = [("\\All", "All Mail"), ("\\Trash", "Bin"), ("\\Junk", "Spam"), ("\\HasNoChildren", "Chats")];
+                list += "* LIST (\\HasNoChildren) \"/\" \"INBOX\"\r\n";
+                own.iter().for_each(|(a, n)| list += &format!("* LIST ({a}) \"/\" \"[Gmail]/{n}\"\r\n"));
+                labels.iter().for_each(|l| list += &format!("* LIST (\\HasNoChildren) \"/\" \"{l}\"\r\n"));
+            }
+            ops.send(Op::Refresh).unwrap();
+            let (got, end) = against(&mut w, move |command| {
+                Say::Ok(match command {
+                    c if c.starts_with("LIST") => list.clone(),
+                    c if c.starts_with("SELECT") && c.contains("All Mail") => {
+                        "* 1 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n* OK [UIDNEXT 2] ok\r\n".into()
+                    }
+                    c if c.starts_with("SELECT") => "* 0 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n".into(),
+                    c if c.starts_with("UID SEARCH") => "* SEARCH 1\r\n".into(),
+                    c if c.starts_with("UID FETCH") => {
+                        format!("* 1 FETCH (UID 1 FLAGS () X-GM-LABELS (\\Inbox {on_it}))\r\n").replace(" )", ")")
+                    }
+                    _ => String::new(),
+                })
+            });
+            end.unwrap();
+            assert_eq!(got.iter().filter(|c| c.starts_with("LIST")).count(), 1, "{got:?}");
+            let told = events.try_iter().filter_map(|e| match e {
+                Event::Folders { folders, .. } => {
+                    Some(folders.into_iter().filter(|f| f.role == "label").map(|f| f.name).collect::<Vec<_>>())
+                }
+                _ => None,
+            });
+            (told.last(), std::mem::take(&mut w.relist))
+        };
+        let names = |l: &[&str]| Some(l.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        // Chats is Gmail's own, not a label.
+        assert_eq!(refresh(&["Car", "Travel"], true).0, names(&["Car", "Travel"]));
+        assert_eq!(refresh(&["Car", "Travel"], true), (None, false), "nothing new, nothing told");
+        // Gone from Gmail, and so from a message: worth asking for the list
+        // again even when that's noticed first.
+        assert_eq!(refresh(&["Travel"], true), (names(&["Travel"]), true));
+        // A list that failed isn't taken to mean everything's gone.
+        assert_eq!(refresh(&["Travel"], false), (None, false));
+        assert_eq!(refresh(&["Travel"], true), (None, false), "still known");
+        assert_eq!(refresh(&[], true), (names(&[]), true));
     }
 
     #[test]

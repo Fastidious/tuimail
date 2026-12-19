@@ -1034,7 +1034,12 @@ impl App {
                 .folders
                 .iter()
                 .position(|f| f.account == account && f.role == role && f.path == path)
-                .or_else(|| self.store.folders.iter().position(|f| f.account == account && f.role == role))
+                .or_else(|| {
+                    // Gone: the one with its part now, or the inbox if it
+                    // was a label or a folder like any other.
+                    let role = if matches!(role, Role::Label | Role::Folder) { Role::Inbox } else { role };
+                    self.store.folders.iter().position(|f| f.account == account && f.role == role)
+                })
                 .unwrap_or(0);
         }
     }
@@ -1433,6 +1438,32 @@ pub(crate) mod tests {
             [(keys[0], Some(true), Some(Role::Archive), false), (keys[1], None, None, true)]
         );
         assert!(sent.iter().all(|c| c.id != 0), "so the worker can say they're done");
+    }
+
+    #[test]
+    fn a_label_deleted_while_its_open_leaves_for_the_inbox() {
+        let (mut app, tx) = live_app();
+        let folder = |path: &str, role: &str| FolderRow {
+            path: path.into(),
+            name: path.into(),
+            role: role.into(),
+            ..Default::default()
+        };
+        let mut folders =
+            vec![folder("INBOX", "inbox"), folder("Car", "label"), folder("Notes", "label"), folder("Bin", "trash")];
+        tx.send(Event::Folders { account: 0, folders: folders.clone() }).unwrap();
+        app.pump();
+        let open = |app: &App| app.store.folders[app.folder].path.clone();
+        app.select_folder(app.store.folders.iter().position(|f| f.path == "Notes").unwrap());
+        folders.remove(1);
+        tx.send(Event::Folders { account: 0, folders: folders.clone() }).unwrap();
+        app.pump();
+        assert_eq!(open(&app), "Notes", "another one going changes nothing");
+        folders.remove(1);
+        tx.send(Event::Folders { account: 0, folders }).unwrap();
+        app.pump();
+        assert_eq!(open(&app), "INBOX");
+        assert!(!app.store.folders.iter().any(|f| f.role == Role::Label));
     }
 
     #[test]

@@ -149,8 +149,9 @@ waiting, and changes that haven't gone when you quit, or while you're
 offline, are kept and go next time. Headers for all your mail are
 cached, and the text of the last twelve months, so search finds words in
 bodies too; older messages and attachments are fetched when you open them.
-New mail arrives through IMAP IDLE, other folders are checked every five
-minutes, and **F5** checks everything now. Gmail is synced through All Mail
+New mail arrives through IMAP IDLE, other folders, and which folders and
+labels there are, are checked every five minutes, and **F5** checks
+everything now. Gmail is synced through All Mail
 with its labels, so a message with three labels is stored once.
 
 The cache is a SQLite file in `~/Library/Caches/tuimail` on macOS and
