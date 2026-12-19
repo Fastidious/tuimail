@@ -1283,13 +1283,22 @@ pub(crate) mod tests {
         app.select_id(original);
         app.run(Action::Reply);
         app.compose.as_mut().unwrap().body = crate::editor::TextArea::new("Thursday it is.");
+        let clock = || chrono::Utc::now().timestamp();
+        let before = clock();
         app.run(Action::Send);
+        let after = clock();
         assert!(app.compose.is_none(), "{:?}", app.compose.as_ref().and_then(|c| c.warning.clone()));
         let live = app.live.as_ref().unwrap();
         assert_eq!(live.queue.len(), 1);
         assert_eq!(live.outbox.as_ref().unwrap().list().len(), 1, "kept on disk");
         assert!(app.store.folders.iter().any(|f| f.role == Role::Outbox), "the Outbox shows");
-        assert!(app.sync_summary(true).0.starts_with("Sending in 10 s"), "{}", app.sync_summary(true).0);
+        // Ten seconds from then; how many are left depends on when it's asked.
+        let due = live.queue[0].item.due;
+        assert!((before + 10..=after + 10).contains(&due), "due {due}, sent between {before} and {after}");
+        let said = app.sync_summary(true).0;
+        let left =
+            said.strip_prefix("Sending in ").and_then(|s| s.split_once(" s · ")).and_then(|(n, _)| n.parse().ok());
+        assert!(left.is_some_and(|n: i64| (1..=10).contains(&n)), "{said}");
 
         // Undo takes it back to the compose window.
         app.run(Action::Undo);
