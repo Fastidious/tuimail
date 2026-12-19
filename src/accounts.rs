@@ -146,10 +146,6 @@ impl App {
             self.live = Some(live);
             return self.warn(format!("Couldn't remove it from the config: {e}"));
         }
-        // Changes still in their undo window go now, then everyone stops.
-        for (_, account, c) in std::mem::take(&mut live.delayed) {
-            live.send(account, crate::sync::Op::Change(c));
-        }
         live.shutdown(Duration::from_secs(3));
         let keys = live.cache.forget_account(&gone.address).unwrap_or_default();
         if let Some(dir) = crate::cache::dir().filter(|_| real) {

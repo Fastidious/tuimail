@@ -143,7 +143,10 @@ next time you open tuimail.
 The server stays the source of truth, so your other mail apps keep working
 alongside tuimail. Every change you make (read, star, archive, move, label,
 delete) goes to the server straight away; deleting from Trash waits eight
-seconds so **Ctrl+Z** can still take it back. Headers for all your mail are
+seconds so **Ctrl+Z** can still take it back. The same change to many
+messages goes as one, a message you open is fetched ahead of whatever is
+waiting, and changes that haven't gone when you quit, or while you're
+offline, are kept and go next time. Headers for all your mail are
 cached, and the text of the last twelve months, so search finds words in
 bodies too; older messages and attachments are fetched when you open them.
 New mail arrives through IMAP IDLE, other folders are checked every five
@@ -152,7 +155,8 @@ with its labels, so a message with three labels is stored once.
 
 The cache is a SQLite file in `~/Library/Caches/tuimail` on macOS and
 `~/.cache/tuimail` (or `$XDG_CACHE_HOME/tuimail`) on Linux. Deleting it is
-safe: tuimail fetches everything again.
+safe: tuimail fetches everything again. Only changes that hadn't reached the
+server yet are lost with it.
 
 When a server can't be reached, its account says "offline" in the folders,
 and the status line says why and when it was last up to date; tuimail

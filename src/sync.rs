@@ -13,9 +13,7 @@ use async_imap::types::{Fetch, Flag, Mailbox, NameAttribute};
 use futures::TryStreamExt;
 use imap_proto::rfc4315::UidSetMember;
 use imap_proto::{Response, ResponseCode, SectionPath, Status};
-use tokio::net::TcpStream;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use tokio_rustls::client::TlsStream;
 
 use crate::account::{Account, Login};
 use crate::cache::{Cache, FolderRow, MessageRow, Wanted, role_name};
@@ -25,7 +23,11 @@ use crate::mend::Mended;
 use crate::mime;
 use crate::smtp::{self, SendError};
 
-type Session = async_imap::Session<Mended<TlsStream<TcpStream>>>;
+/// What a session runs over: TLS, or a test's stand-in.
+trait Wire: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + std::fmt::Debug> Wire for T {}
+
+type Session = async_imap::Session<Mended<Box<dyn Wire>>>;
 
 /// What the UI asks a worker to do.
 #[derive(Debug)]
@@ -84,8 +86,15 @@ pub struct SendJob {
     pub data: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Change {
+    /// Where the cache keeps it until the server has it; 0 if it doesn't.
+    #[serde(skip)]
+    pub id: i64,
+    /// Not to be made together with others: that was tried.
+    #[serde(skip)]
+    pub alone: bool,
     pub key: i64,
     pub seen: Option<bool>,
     pub flagged: Option<bool>,
@@ -101,7 +110,20 @@ pub struct Change {
 
 impl Change {
     pub fn is_empty(&self) -> bool {
-        *self == Change { key: self.key, ..Default::default() }
+        *self == Change { key: self.key, id: self.id, alone: self.alone, ..Default::default() }
+    }
+
+    /// The same thing done to another message, so both can go at once.
+    fn goes_with(&self, o: &Change) -> bool {
+        let what = |c: &Change| Change { key: 0, id: 0, ..c.clone() };
+        !self.alone && !o.alone && what(self) == what(o)
+    }
+
+    /// Flags to add and to take away.
+    fn flags(&self) -> (Vec<&'static str>, Vec<&'static str>) {
+        let all = [(self.seen, "\\Seen"), (self.flagged, "\\Flagged"), (self.answered, "\\Answered")];
+        let want = |v: bool| all.iter().filter(|(w, _)| *w == Some(v)).map(|(_, f)| *f).collect();
+        (want(true), want(false))
     }
 }
 
@@ -361,7 +383,10 @@ impl async_imap::Authenticator for Xoauth2 {
 
 #[derive(Debug)]
 enum Fail {
+    /// The connection is no good any more.
     Net(String),
+    /// The server won't do this one thing; the connection is fine.
+    No(String),
     Refused(String),
     Stop,
 }
@@ -369,7 +394,7 @@ enum Fail {
 impl Fail {
     fn text(self) -> String {
         match self {
-            Fail::Net(s) | Fail::Refused(s) => s,
+            Fail::Net(s) | Fail::No(s) | Fail::Refused(s) => s,
             Fail::Stop => "stopped".into(),
         }
     }
@@ -377,7 +402,10 @@ impl Fail {
 
 impl From<async_imap::error::Error> for Fail {
     fn from(e: async_imap::error::Error) -> Self {
-        Fail::Net(said(&e))
+        match e {
+            async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_) => Fail::No(said(&e)),
+            _ => Fail::Net(said(&e)),
+        }
     }
 }
 
@@ -422,7 +450,8 @@ async fn connect(account: &Account, how: &Login) -> Result<Session, Fail> {
         tcp
     };
     let tls = crate::net::tls(tcp, &account.host, account.ca_file.as_deref()).await.map_err(Fail::Net)?;
-    let mut client = async_imap::Client::new(Mended::new(tls));
+    let wire: Box<dyn Wire> = Box::new(tls);
+    let mut client = async_imap::Client::new(Mended::new(wire));
     if !account.starttls() {
         client.read_response().await?.ok_or(Fail::Net("no greeting".into()))?;
     }
@@ -500,6 +529,21 @@ pub(crate) fn list_of(raw: &[u8]) -> String {
     }
 }
 
+/// A message's flags after adding and taking away these.
+fn with_flags(old: &[String], add: &[&str], remove: &[&str]) -> Vec<String> {
+    let kept = old.iter().filter(|f| !remove.contains(&f.as_str()) && !add.contains(&f.as_str())).cloned();
+    kept.chain(add.iter().map(|f| f.to_string())).collect()
+}
+
+/// What to STORE for a change's Gmail labels.
+fn label_changes(c: &Change) -> Vec<String> {
+    [('+', &c.add_labels), ('-', &c.remove_labels)]
+        .into_iter()
+        .filter(|(_, l)| !l.is_empty())
+        .map(|(sign, l)| format!("{sign}X-GM-LABELS ({})", l.iter().map(|x| quote(x)).collect::<Vec<_>>().join(" ")))
+        .collect()
+}
+
 fn flag_text(f: &Flag<'_>) -> String {
     match f {
         Flag::Seen => "\\Seen".into(),
@@ -531,6 +575,9 @@ const HEADERS: &str = "BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-
 /// For rows kept from before List-Unsubscribe was fetched with the rest.
 const LIST_HEADERS: &str = "BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)]";
 const BATCH: usize = 400;
+/// Messages changed with one command. Not so many that someone opening one
+/// meanwhile waits long.
+const GROUP: usize = 250;
 /// Bodies are kept for this long.
 const BODY_DAYS: i64 = 365;
 /// Text parts larger than this wait until the message is opened.
@@ -785,7 +832,7 @@ async fn run_codes(s: &mut Session, cmd: &str) -> Result<Vec<(u32, u32)>, Fail> 
                 take(&outcome.code, &mut map);
                 return match status {
                     Status::Ok => Ok(map),
-                    _ => Err(Fail::Net(format!(
+                    _ => Err(Fail::No(format!(
                         "server said no: {}",
                         outcome
                             .information
@@ -821,6 +868,8 @@ struct Worker {
     refresh: bool,
     /// Mailboxes to sync soon (a change landed there).
     dirty: Vec<String>,
+    /// Connections lost over a change, one after the other.
+    lost: u8,
 }
 
 impl Worker {
@@ -849,6 +898,7 @@ impl Worker {
             rewrap_from: Some(0),
             refresh: false,
             dirty: Vec::new(),
+            lost: 0,
         }
     }
 
@@ -911,7 +961,7 @@ impl Worker {
                         }
                     }
                 }
-                Fail::Net(msg) => {
+                Fail::Net(msg) | Fail::No(msg) => {
                     self.state(State::Offline(msg));
                     let until = tokio::time::sleep(backoff);
                     tokio::pin!(until);
@@ -1023,17 +1073,7 @@ impl Worker {
     /// Take what the UI sent, then do it. Stop comes back as an error so
     /// every caller unwinds.
     async fn run_ops(&mut self, s: &mut Session) -> Result<(), Fail> {
-        while let Ok(op) = self.ops.try_recv() {
-            self.pending.push_back(op);
-        }
-        // Someone waiting on a body goes first.
-        if let Some(i) = self.pending.iter().position(|o| matches!(o, Op::Body(_)))
-            && i > 0
-        {
-            let op = self.pending.remove(i).expect("index in range");
-            self.pending.push_front(op);
-        }
-        while let Some(op) = self.pending.pop_front() {
+        while let Some(op) = self.next_op() {
             match op {
                 Op::Stop => {
                     let _ = s.logout().await;
@@ -1041,12 +1081,15 @@ impl Worker {
                 }
                 Op::Refresh => self.refresh = true,
                 Op::Wake => self.check_alive(s).await?,
-                Op::Body(key) => {
-                    if let Err(Fail::Net(e)) = self.fetch_one_body(s, key).await {
+                Op::Body(key) => match self.fetch_one_body(s, key).await {
+                    Ok(()) => {}
+                    Err(Fail::Stop) => return Err(Fail::Stop),
+                    Err(Fail::No(error)) => self.emit(Event::BodyFailed { key, error }),
+                    Err(Fail::Net(e) | Fail::Refused(e)) => {
                         self.emit(Event::BodyFailed { key, error: e.clone() });
                         return Err(Fail::Net(e));
                     }
-                }
+                },
                 Op::Attachment { key, section, dest, purpose } => {
                     let result = self.fetch_attachment(s, key, &section, &dest).await;
                     let lost = matches!(result, Err(Fail::Net(ref e)) if e.contains("connection"));
@@ -1057,19 +1100,15 @@ impl Worker {
                     }
                 }
                 Op::Change(c) => {
-                    let key = c.key;
-                    let result = self.apply(s, &c).await;
-                    let row = self.cache.message(key)?.map(Box::new);
-                    match result {
-                        Ok(()) => self.emit(Event::Applied { account: self.index, key, row, error: None }),
-                        Err(Fail::Stop) => return Err(Fail::Stop),
-                        Err(Fail::Net(e) | Fail::Refused(e)) => {
-                            self.emit(Event::Applied { account: self.index, key, row, error: Some(e.clone()) });
-                            if e.contains("connection") || e.contains("Connection") {
-                                return Err(Fail::Net(e));
-                            }
-                        }
+                    let mut group = vec![c];
+                    while group.len() < GROUP
+                        && let Some(Op::Change(next)) = self.pending.front()
+                        && next.goes_with(&group[0])
+                        && let Some(Op::Change(next)) = self.pending.pop_front()
+                    {
+                        group.push(next);
                     }
+                    self.make(s, group).await?;
                 }
                 Op::Draft { raw, replace } => {
                     if let Err(e) = self.store_draft(s, &raw, replace).await {
@@ -1093,6 +1132,61 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// What to do next, out of everything asked for by now: a message
+    /// someone is waiting to read, the one they opened last first, and then
+    /// the rest in order.
+    fn next_op(&mut self) -> Option<Op> {
+        while let Ok(op) = self.ops.try_recv() {
+            self.pending.push_back(op);
+        }
+        match self.pending.iter().rposition(|o| matches!(o, Op::Body(_))) {
+            Some(i) => self.pending.remove(i),
+            None => self.pending.pop_front(),
+        }
+    }
+
+    /// Make one change, to one message or to many at once, and tell the UI
+    /// how it went. If the connection goes, it's made again on the next.
+    async fn make(&mut self, s: &mut Session, mut group: Vec<Change>) -> Result<(), Fail> {
+        let many = group.len() > 1;
+        let result = if many { self.apply_all(s, &group).await } else { self.apply(s, &group[0]).await.map(|()| true) };
+        let (error, lost) = match result {
+            Ok(true) => (None, None),
+            // One at a time, then, so that what's wrong with one message
+            // doesn't keep the others from changing.
+            Ok(false) | Err(Fail::No(_)) if many => {
+                self.again(group, true);
+                return Ok(());
+            }
+            Ok(false) => (None, None),
+            Err(Fail::Stop) => return Err(Fail::Stop),
+            Err(Fail::No(e) | Fail::Refused(e)) => (Some(e), None),
+            Err(Fail::Net(e)) => {
+                self.lost += 1;
+                // A change that ends every connection isn't tried for ever.
+                if many || self.lost < 3 {
+                    self.again(group, self.lost > 1);
+                    return Err(Fail::Net(e));
+                }
+                (Some(e.clone()), Some(e))
+            }
+        };
+        self.lost = 0;
+        self.cache.done_with(&group)?;
+        for c in group.drain(..) {
+            let row = self.cache.message(c.key)?.map(Box::new);
+            self.emit(Event::Applied { account: self.index, key: c.key, row, error: error.clone() });
+        }
+        lost.map_or(Ok(()), |e| Err(Fail::Net(e)))
+    }
+
+    /// Put changes back at the front of the queue, in order.
+    fn again(&mut self, group: Vec<Change>, alone: bool) {
+        for c in group.into_iter().rev() {
+            self.pending.push_front(Op::Change(Change { alone: alone || c.alone, ..c }));
+        }
     }
 
     async fn select(&mut self, s: &mut Session, path: &str) -> Result<Mailbox, Fail> {
@@ -1476,6 +1570,12 @@ impl Worker {
                     }
                     Ok(())
                 })?;
+                // Someone wants something: what's been looked at stays so,
+                // and the rest is found again.
+                if !self.ops.is_empty() {
+                    self.emit(Event::Cached { previews });
+                    return Ok(true);
+                }
             }
         }
         if !previews.is_empty() {
@@ -1600,15 +1700,30 @@ impl Worker {
 
     // ── changes ─────────────────────────────────────────────────────────
 
-    async fn store(&mut self, s: &mut Session, uid: u32, what: &str) -> Result<(), Fail> {
-        let _: Vec<Fetch> = s.uid_store(uid.to_string(), what).await?.try_collect().await?;
+    /// Change flags or labels of a message, or of a set of them (`uid_set`).
+    /// Not the library's own, which takes a refusal for success.
+    async fn store(&mut self, s: &mut Session, uids: impl std::fmt::Display, what: &str) -> Result<(), Fail> {
+        run_codes(s, &format!("UID STORE {uids} {what}")).await.map(|_| ())
+    }
+
+    async fn store_flags(
+        &mut self,
+        s: &mut Session,
+        uids: impl std::fmt::Display,
+        (add, remove): (&[&str], &[&str]),
+    ) -> Result<(), Fail> {
+        for (sign, flags) in [('+', add), ('-', remove)] {
+            if !flags.is_empty() {
+                self.store(s, &uids, &format!("{sign}FLAGS.SILENT ({})", flags.join(" "))).await?;
+            }
+        }
         Ok(())
     }
 
-    async fn expunge_uid(&mut self, s: &mut Session, uid: u32) -> Result<(), Fail> {
-        self.store(s, uid, "+FLAGS.SILENT (\\Deleted)").await?;
+    async fn expunge_uids(&mut self, s: &mut Session, uids: impl std::fmt::Display) -> Result<(), Fail> {
+        self.store(s, &uids, "+FLAGS.SILENT (\\Deleted)").await?;
         if self.caps.uidplus {
-            let _: Vec<u32> = s.uid_expunge(uid.to_string()).await?.try_collect().await?;
+            let _: Vec<u32> = s.uid_expunge(uids.to_string()).await?.try_collect().await?;
         } else {
             let _: Vec<u32> = s.expunge().await?.try_collect().await?;
         }
@@ -1617,18 +1732,31 @@ impl Worker {
 
     /// Move a message; returns its UID in the new mailbox if the server said.
     async fn move_uid(&mut self, s: &mut Session, from: &str, uid: u32, to: &str) -> Result<Option<u32>, Fail> {
+        Ok(self.move_uids(s, from, &[uid], to).await?.get(&uid).copied())
+    }
+
+    /// Move messages; returns their old and new UIDs, as far as the server
+    /// said.
+    async fn move_uids(
+        &mut self,
+        s: &mut Session,
+        from: &str,
+        uids: &[u32],
+        to: &str,
+    ) -> Result<HashMap<u32, u32>, Fail> {
         self.ensure(s, from).await?;
+        let set = uid_set(uids);
         let map = if self.caps.mv {
-            run_codes(s, &format!("UID MOVE {uid} {}", quote(to))).await?
+            run_codes(s, &format!("UID MOVE {set} {}", quote(to))).await?
         } else {
-            let map = run_codes(s, &format!("UID COPY {uid} {}", quote(to))).await?;
-            self.store(s, uid, "+FLAGS.SILENT (\\Deleted)").await?;
+            let map = run_codes(s, &format!("UID COPY {set} {}", quote(to))).await?;
+            self.store(s, &set, "+FLAGS.SILENT (\\Deleted)").await?;
             if self.caps.uidplus {
-                let _: Vec<u32> = s.uid_expunge(uid.to_string()).await?.try_collect().await?;
+                let _: Vec<u32> = s.uid_expunge(&set).await?.try_collect().await?;
             }
             map
         };
-        Ok(map.iter().find(|(src, _)| *src == uid).map(|(_, dst)| *dst))
+        Ok(map.into_iter().collect())
     }
 
     /// Find a message in a mailbox by its Gmail id or Message-ID.
@@ -1642,12 +1770,14 @@ impl Worker {
         Ok(s.uid_search(q).await?.into_iter().max())
     }
 
-    /// Fetch one message's flags and labels and record them.
-    async fn refresh_row(&mut self, s: &mut Session, mailbox: &str, uid: u32, id: i64) -> Result<(), Fail> {
+    /// Fetch messages' flags and labels and record them: (UID, id) each.
+    async fn refresh_rows(&mut self, s: &mut Session, mailbox: &str, rows: &[(u32, i64)]) -> Result<(), Fail> {
         self.ensure(s, mailbox).await?;
         let gm = if self.caps.gmail { " X-GM-LABELS" } else { "" };
-        let fetched: Vec<Fetch> = s.uid_fetch(uid.to_string(), format!("(UID FLAGS{gm})")).await?.try_collect().await?;
-        if let Some(f) = fetched.iter().find(|f| f.uid == Some(uid)) {
+        let uids: Vec<u32> = rows.iter().map(|r| r.0).collect();
+        let fetched: Vec<Fetch> = s.uid_fetch(uid_set(&uids), format!("(UID FLAGS{gm})")).await?.try_collect().await?;
+        for (uid, id) in rows {
+            let Some(f) = fetched.iter().find(|f| f.uid == Some(*uid)) else { continue };
             let flags: Vec<String> = f.flags().map(|x| flag_text(&x)).collect();
             let labels: Option<Vec<String>> = f.gmail_labels().map(|l| l.iter().map(|s| s.to_string()).collect());
             let role = if self.caps.gmail && self.plan.path("archive").is_some_and(|p| p == mailbox) {
@@ -1655,7 +1785,7 @@ impl Worker {
             } else {
                 Some(self.plan.role_of(mailbox).to_string())
             };
-            self.cache.set_flags(id, &flags, labels.as_deref(), role.as_deref())?;
+            self.cache.set_flags(*id, &flags, labels.as_deref(), role.as_deref())?;
         }
         Ok(())
     }
@@ -1666,27 +1796,11 @@ impl Worker {
         let mut uid = row.uid;
 
         // Flags first: they travel with the message if it moves.
-        let mut add = Vec::new();
-        let mut remove = Vec::new();
-        for (want, flag) in [(c.seen, "\\Seen"), (c.flagged, "\\Flagged"), (c.answered, "\\Answered")] {
-            match want {
-                Some(true) => add.push(flag),
-                Some(false) => remove.push(flag),
-                None => {}
-            }
-        }
+        let (add, remove) = c.flags();
         if !add.is_empty() || !remove.is_empty() {
             self.ensure(s, &mailbox).await?;
-            if !add.is_empty() {
-                self.store(s, uid, &format!("+FLAGS.SILENT ({})", add.join(" "))).await?;
-            }
-            if !remove.is_empty() {
-                self.store(s, uid, &format!("-FLAGS.SILENT ({})", remove.join(" "))).await?;
-            }
-            let mut flags = row.flags.clone();
-            flags.retain(|f| !remove.contains(&f.as_str()) && !add.contains(&f.as_str()));
-            flags.extend(add.iter().map(|f| f.to_string()));
-            self.cache.set_flags(row.id, &flags, None, None)?;
+            self.store_flags(s, uid, (&add, &remove)).await?;
+            self.cache.set_flags(row.id, &with_flags(&row.flags, &add, &remove), None, None)?;
         }
 
         // Gmail labels.
@@ -1694,14 +1808,10 @@ impl Worker {
             let all = self.plan.path("archive").cloned();
             if all.as_deref() == Some(mailbox.as_str()) {
                 self.ensure(s, &mailbox).await?;
-                let q = |l: &[String]| l.iter().map(|x| quote(x)).collect::<Vec<_>>().join(" ");
-                if !c.add_labels.is_empty() {
-                    self.store(s, uid, &format!("+X-GM-LABELS ({})", q(&c.add_labels))).await?;
+                for what in label_changes(c) {
+                    self.store(s, uid, &what).await?;
                 }
-                if !c.remove_labels.is_empty() {
-                    self.store(s, uid, &format!("-X-GM-LABELS ({})", q(&c.remove_labels))).await?;
-                }
-                self.refresh_row(s, &mailbox, uid, row.id).await?;
+                self.refresh_rows(s, &mailbox, &[(uid, row.id)]).await?;
             }
         }
 
@@ -1715,21 +1825,7 @@ impl Worker {
             if self.caps.gmail {
                 self.gmail_move(s, &row, &target).await?;
             } else {
-                let dest = if c.role == Some(Role::Folder) {
-                    target.clone()
-                } else {
-                    match self.plan.path(&target).cloned() {
-                        Some(p) => p,
-                        None if target == "archive" || target == "spam" => {
-                            // Made the first time it's needed, as other apps do.
-                            let name = if target == "archive" { "Archive" } else { "Junk" };
-                            s.create(name).await?;
-                            self.plan(s).await?;
-                            self.plan.path(&target).cloned().unwrap_or_else(|| name.into())
-                        }
-                        None => return Err(Fail::Net(format!("this account has no {target} folder"))),
-                    }
-                };
+                let dest = self.destination(s, c.role == Some(Role::Folder), &target).await?;
                 if dest != mailbox {
                     let new_uid = match self.move_uid(s, &mailbox, uid, &dest).await? {
                         Some(u) => Some(u),
@@ -1763,6 +1859,114 @@ impl Worker {
         Ok(())
     }
 
+    /// The mailbox a move ends in, away from Gmail: the one named, or the
+    /// one with that role.
+    async fn destination(&mut self, s: &mut Session, named: bool, target: &str) -> Result<String, Fail> {
+        if named {
+            return Ok(target.to_string());
+        }
+        match self.plan.path(target).cloned() {
+            Some(p) => Ok(p),
+            None if target == "archive" || target == "spam" => {
+                // Made the first time it's needed, as other apps do.
+                let name = if target == "archive" { "Archive" } else { "Junk" };
+                s.create(name).await?;
+                self.plan(s).await?;
+                Ok(self.plan.path(target).cloned().unwrap_or_else(|| name.into()))
+            }
+            None => Err(Fail::No(format!("this account has no {target} folder"))),
+        }
+    }
+
+    /// Make the same change to many messages, with a command or two for
+    /// each mailbox they're in. False, with nothing done, if this change
+    /// has to be made one message at a time.
+    async fn apply_all(&mut self, s: &mut Session, group: &[Change]) -> Result<bool, Fail> {
+        let c = &group[0];
+        let mut boxes: Vec<(String, Vec<MessageRow>)> = Vec::new();
+        for c in group {
+            let Some(row) = self.cache.message(c.key)? else { continue };
+            match boxes.iter_mut().find(|(b, _)| *b == row.mailbox) {
+                Some((_, rows)) => rows.push(row),
+                None => boxes.push((row.mailbox.clone(), vec![row])),
+            }
+        }
+        let all_mail = self.plan.path("archive").filter(|_| self.caps.gmail).cloned();
+        let within = |these: &[Option<&String>]| boxes.iter().all(|(b, _)| these.contains(&Some(b)));
+        let dest = match c.role.filter(|_| !c.expunge) {
+            None => None,
+            Some(r @ (Role::Trash | Role::Spam)) if self.caps.gmail => {
+                let name = role_name(r);
+                Some(self.plan.path(name).cloned().ok_or(Fail::No(format!("no {name} folder")))?)
+            }
+            // A label to put on or take off, in All Mail. Out of Trash or
+            // Spam, each has to be looked for where it went.
+            Some(Role::Inbox | Role::Archive) if self.caps.gmail && within(&[all_mail.as_ref()]) => None,
+            Some(_) if self.caps.gmail => return Ok(false),
+            Some(Role::Folder) => c.mailbox.clone(),
+            Some(r) => Some(self.destination(s, false, role_name(r)).await?),
+        };
+        // Without UIDPLUS the server doesn't say where they went; and in
+        // Gmail, only what's in Trash or Spam is deleted there and then.
+        if (dest.is_some() && !self.caps.uidplus)
+            || (c.expunge && self.caps.gmail && !within(&[self.plan.path("trash"), self.plan.path("spam")]))
+        {
+            return Ok(false);
+        }
+        let (add, remove) = c.flags();
+        for (mailbox, rows) in &boxes {
+            let uids: Vec<u32> = rows.iter().map(|r| r.uid).collect();
+            let set = uid_set(&uids);
+            // Flags first: they travel with the messages if those move.
+            if !add.is_empty() || !remove.is_empty() {
+                self.ensure(s, mailbox).await?;
+                self.store_flags(s, &set, (&add, &remove)).await?;
+                self.cache.transaction(|k| {
+                    rows.iter().try_for_each(|r| k.set_flags(r.id, &with_flags(&r.flags, &add, &remove), None, None))
+                })?;
+            }
+            if all_mail.as_ref() == Some(mailbox) {
+                let mut labels = label_changes(c);
+                match c.role.filter(|_| !c.expunge) {
+                    Some(Role::Inbox) => labels.push("+X-GM-LABELS (\\Inbox)".into()),
+                    Some(Role::Archive) => labels.push("-X-GM-LABELS (\\Inbox)".into()),
+                    _ => {}
+                }
+                if !labels.is_empty() {
+                    self.ensure(s, mailbox).await?;
+                    for what in &labels {
+                        self.store(s, &set, what).await?;
+                    }
+                    let rows: Vec<(u32, i64)> = rows.iter().map(|r| (r.uid, r.id)).collect();
+                    self.refresh_rows(s, mailbox, &rows).await?;
+                }
+            }
+            if let Some(dest) = dest.as_ref().filter(|d| *d != mailbox) {
+                let moved = self.move_uids(s, mailbox, &uids, dest).await?;
+                let role = self.plan.role_of(dest).to_string();
+                self.cache.transaction(|k| {
+                    rows.iter()
+                        .filter_map(|r| Some((r.id, *moved.get(&r.uid)?)))
+                        .try_for_each(|(id, uid)| k.relocate(id, dest, uid, &role))
+                })?;
+                // Any it said nothing about weren't there to move. Wherever
+                // they are, we'll meet them again when that folder syncs.
+                let gone: Vec<i64> = rows.iter().filter(|r| !moved.contains_key(&r.uid)).map(|r| r.id).collect();
+                if !gone.is_empty() {
+                    self.cache.remove(&gone)?;
+                    self.emit(Event::Removed { keys: gone });
+                    self.dirty.push(dest.clone());
+                }
+            }
+            if c.expunge {
+                self.ensure(s, mailbox).await?;
+                self.expunge_uids(s, &set).await?;
+                self.cache.remove(&rows.iter().map(|r| r.id).collect::<Vec<_>>())?;
+            }
+        }
+        Ok(true)
+    }
+
     async fn delete_forever(&mut self, s: &mut Session, row: &MessageRow) -> Result<(), Fail> {
         let trash = self.plan.path("trash").cloned();
         let spam = self.plan.path("spam").cloned();
@@ -1770,27 +1974,27 @@ impl Worker {
         if self.caps.gmail && !in_bin {
             // In Gmail, expunging from All Mail only takes labels away; the
             // message has to go through the Trash.
-            let trash = trash.ok_or(Fail::Net("this account has no Trash".into()))?;
+            let trash = trash.ok_or(Fail::No("this account has no Trash".into()))?;
             let new_uid = match self.move_uid(s, &row.mailbox, row.uid, &trash).await? {
                 Some(u) => Some(u),
                 None => self.locate(s, &trash, row).await?,
             };
             if let Some(u) = new_uid {
                 self.ensure(s, &trash).await?;
-                self.expunge_uid(s, u).await?;
+                self.expunge_uids(s, u).await?;
             }
             return Ok(());
         }
         self.ensure(s, &row.mailbox).await?;
-        self.expunge_uid(s, row.uid).await
+        self.expunge_uids(s, row.uid).await
     }
 
     async fn gmail_move(&mut self, s: &mut Session, row: &MessageRow, target: &str) -> Result<(), Fail> {
-        let all = self.plan.path("archive").cloned().ok_or(Fail::Net("no All Mail folder".into()))?;
+        let all = self.plan.path("archive").cloned().ok_or(Fail::No("no All Mail folder".into()))?;
         let cur = row.mailbox.clone();
         match target {
             "trash" | "spam" => {
-                let dest = self.plan.path(target).cloned().ok_or(Fail::Net(format!("no {target} folder")))?;
+                let dest = self.plan.path(target).cloned().ok_or(Fail::No(format!("no {target} folder")))?;
                 if dest == cur {
                     return Ok(());
                 }
@@ -1830,7 +2034,7 @@ impl Worker {
                     "archive" => self.store(s, uid, "-X-GM-LABELS (\\Inbox)").await?,
                     _ => {}
                 }
-                self.refresh_row(s, &all, uid, row.id).await?;
+                self.refresh_rows(s, &all, &[(uid, row.id)]).await?;
             }
             _ => {}
         }
@@ -2052,6 +2256,227 @@ mod tests {
         assert_eq!(l.attachments.len(), 1);
     }
 
+    /// What the made-up server says to a command.
+    enum Say {
+        /// These lines, then OK.
+        Ok(String),
+        No,
+        /// Nothing: it hangs up.
+        Bye,
+    }
+
+    /// A worker for a made-up Gmail with `n` unread messages in All Mail,
+    /// UIDs from 1, none with its text here yet.
+    fn gmail_worker(n: u32) -> (Worker, UnboundedSender<Op>, Receiver<Event>, Vec<i64>) {
+        let cfg = AccountConfig { address: "me@gmail.com".into(), ..Default::default() };
+        let account = Account::from_config(&cfg).unwrap();
+        let cache = Cache::memory();
+        let part = mime::Part {
+            kind: 'p',
+            section: "1".into(),
+            mime: "text/plain".into(),
+            charset: None,
+            encoding: "7bit".into(),
+            size: 5,
+            name: String::new(),
+            cid: String::new(),
+            flow: Flow::Fixed,
+        };
+        let row = |uid| MessageRow {
+            account: "me@gmail.com".into(),
+            mailbox: "All".into(),
+            uid,
+            gm_msgid: Some(uid.into()),
+            role: "inbox".into(),
+            labels: vec!["\\Inbox".into()],
+            parts: vec![part.clone()],
+            list: Some(String::new()),
+            ..Default::default()
+        };
+        let keys = (1..=n).map(|uid| cache.put(&row(uid)).unwrap()).collect();
+        let (tx, events) = std::sync::mpsc::channel();
+        let (ops, rx) = unbounded_channel();
+        let mut w = Worker::new(0, account, Secret::Password("pw".into()), cache, tx, rx);
+        w.caps = Caps { gmail: true, condstore: false, mv: true, uidplus: true, idle: true };
+        let listed: Vec<Listed> =
+            listed(&[("\\All", "All"), ("\\Trash", "Bin"), ("\\Junk", "Spam"), ("\\HasNoChildren", "INBOX")]);
+        w.plan = build_plan(&listed, true).0;
+        (w, ops, events, keys)
+    }
+
+    /// Run what the worker was asked to do against a server that answers
+    /// with `answer`: the commands it got, and how that ended.
+    fn against(
+        w: &mut Worker,
+        mut answer: impl FnMut(&str) -> Say + Send + 'static,
+    ) -> (Vec<String>, Result<(), Fail>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (client, server) = tokio::io::duplex(1 << 16);
+            let srv = tokio::spawn(async move {
+                let (r, mut out) = tokio::io::split(server);
+                let mut r = BufReader::new(r);
+                out.write_all(b"* OK ready\r\n").await.unwrap();
+                let (mut line, mut got) = (String::new(), Vec::new());
+                while r.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                    let say = if command.starts_with("LOGIN") {
+                        Say::Ok(String::new())
+                    } else {
+                        got.push(command.to_string());
+                        answer(command)
+                    };
+                    let text = match say {
+                        Say::Ok(lines) => format!("{lines}{tag} OK done\r\n"),
+                        Say::No => format!("{tag} NO not this one\r\n"),
+                        Say::Bye => return got,
+                    };
+                    out.write_all(text.as_bytes()).await.unwrap();
+                    line.clear();
+                }
+                got
+            });
+            let wire: Box<dyn Wire> = Box::new(client);
+            let mut c = async_imap::Client::new(Mended::new(wire));
+            c.read_response().await.unwrap();
+            let mut s = c.login("me", "pw").await.map_err(|e| e.0).unwrap();
+            w.selected = None;
+            let end = w.run_ops(&mut s).await;
+            drop(s);
+            (srv.await.unwrap(), end)
+        })
+    }
+
+    fn applied(events: &Receiver<Event>) -> Vec<(i64, Option<String>)> {
+        let of = |e| if let Event::Applied { key, error, .. } = e { Some((key, error)) } else { None };
+        events.try_iter().filter_map(of).collect()
+    }
+
+    /// Ask for the same change to all of these, the way the UI does.
+    fn ask(w: &Worker, ops: &UnboundedSender<Op>, keys: &[i64], what: Change) {
+        let mut changes: Vec<Change> = keys.iter().map(|&key| Change { key, ..what.clone() }).collect();
+        w.cache.keep_changes("me@gmail.com", &mut changes).unwrap();
+        changes.into_iter().for_each(|c| ops.send(Op::Change(c)).unwrap());
+    }
+
+    const READ: &str = "+FLAGS.SILENT (\\Seen)";
+
+    #[test]
+    fn many_changes_go_together_and_an_opened_message_before_them() {
+        let (mut w, ops, events, keys) = gmail_worker(600);
+        ask(&w, &ops, &keys, Change { seen: Some(true), ..Default::default() });
+        // Two are opened while the first command is under way.
+        let (reader, opened) = (ops.clone(), [keys[500], keys[6]]);
+        let mut first = true;
+        let (got, end) = against(&mut w, move |command| {
+            if command.starts_with("UID STORE") && std::mem::take(&mut first) {
+                opened.iter().for_each(|k| reader.send(Op::Body(*k)).unwrap());
+            }
+            let uid = command.strip_prefix("UID FETCH ").and_then(|c| c.split(' ').next());
+            Say::Ok(uid.map(|u| format!("* 1 FETCH (UID {u} BODY[1] {{5}}\r\nhello)\r\n")).unwrap_or_default())
+        });
+        end.unwrap();
+        let want = [
+            "SELECT \"All\"".to_string(),
+            format!("UID STORE 1:250 {READ}"),
+            // The one on screen now, then the one before it.
+            "UID FETCH 7 (UID BODY.PEEK[1])".into(),
+            "UID FETCH 501 (UID BODY.PEEK[1])".into(),
+            format!("UID STORE 251:500 {READ}"),
+            format!("UID STORE 501:600 {READ}"),
+        ];
+        assert_eq!(got, want);
+        let told = applied(&events);
+        assert_eq!(told.len(), 600);
+        assert!(told.iter().all(|(_, e)| e.is_none()));
+        assert!(keys.iter().all(|k| w.cache.message(*k).unwrap().unwrap().has_flag("\\Seen")));
+        assert!(w.cache.unsent("me@gmail.com").unwrap().is_empty());
+    }
+
+    #[test]
+    fn changes_to_a_message_stay_in_order() {
+        let (mut w, ops, _events, keys) = gmail_worker(3);
+        ask(&w, &ops, &keys, Change { seen: Some(true), ..Default::default() });
+        ask(&w, &ops, &keys[..2], Change { seen: Some(false), ..Default::default() });
+        ask(&w, &ops, &keys, Change { role: Some(Role::Archive), ..Default::default() });
+        ask(&w, &ops, &keys[1..], Change { role: Some(Role::Trash), ..Default::default() });
+        let (got, end) = against(&mut w, |command| {
+            Say::Ok(match command {
+                c if c.starts_with("UID FETCH") => {
+                    (1..=3).map(|u| format!("* {u} FETCH (UID {u} FLAGS () X-GM-LABELS (\"Travel\"))\r\n")).collect()
+                }
+                c if c.starts_with("UID MOVE") => "* OK [COPYUID 1 2:3 70:71] moved\r\n".into(),
+                _ => String::new(),
+            })
+        });
+        end.unwrap();
+        let want = [
+            "SELECT \"All\"",
+            "UID STORE 1:3 +FLAGS.SILENT (\\Seen)",
+            "UID STORE 1:2 -FLAGS.SILENT (\\Seen)",
+            "UID STORE 1:3 -X-GM-LABELS (\\Inbox)",
+            "UID FETCH 1:3 (UID FLAGS X-GM-LABELS)",
+            "UID MOVE 2:3 \"Bin\"",
+        ];
+        assert_eq!(got, want);
+        let at = |k: i64| w.cache.message(k).unwrap().map(|r| (r.mailbox, r.uid, r.role)).unwrap();
+        assert_eq!(at(keys[0]), ("All".into(), 1, "archive".into()));
+        assert_eq!(at(keys[1]), ("Bin".into(), 70, "trash".into()));
+        assert_eq!(at(keys[2]), ("Bin".into(), 71, "trash".into()));
+    }
+
+    #[test]
+    fn one_refused_message_doesnt_hold_the_others_back() {
+        let (mut w, ops, events, keys) = gmail_worker(4);
+        ask(&w, &ops, &keys, Change { flagged: Some(true), ..Default::default() });
+        // Any command that has message 3 in it is refused.
+        let (got, end) = against(&mut w, |command| match command {
+            c if c.starts_with("UID STORE 1:4 ") || c.starts_with("UID STORE 3 ") => Say::No,
+            _ => Say::Ok(String::new()),
+        });
+        end.unwrap();
+        assert_eq!(got.iter().filter(|c| c.starts_with("UID STORE")).count(), 5, "{got:?}");
+        let told = applied(&events);
+        let refused: Vec<i64> = told.iter().filter(|(_, e)| e.is_some()).map(|(k, _)| *k).collect();
+        assert_eq!((told.len(), refused), (4, vec![keys[2]]));
+        let starred = |k: &&i64| w.cache.message(**k).unwrap().unwrap().has_flag("\\Flagged");
+        assert_eq!(keys.iter().filter(starred).count(), 3);
+        assert!(w.cache.unsent("me@gmail.com").unwrap().is_empty(), "a refusal is an answer too");
+    }
+
+    #[test]
+    fn a_lost_connection_loses_no_changes() {
+        let (mut w, ops, events, keys) = gmail_worker(3);
+        ask(&w, &ops, &keys, Change { seen: Some(true), ..Default::default() });
+        let hang_up = |command: &str| if command.starts_with("UID STORE") { Say::Bye } else { Say::Ok(String::new()) };
+        assert!(matches!(against(&mut w, hang_up).1, Err(Fail::Net(_))));
+        assert!(applied(&events).is_empty(), "nothing to tell yet");
+        assert_eq!(w.cache.unsent("me@gmail.com").unwrap().len(), 3, "kept, if tuimail closes now");
+        // Connected again, they go.
+        let (got, end) = against(&mut w, |_| Say::Ok(String::new()));
+        end.unwrap();
+        assert_eq!(got[1], format!("UID STORE 1:3 {READ}"));
+        assert_eq!(applied(&events).len(), 3);
+        assert!(w.cache.unsent("me@gmail.com").unwrap().is_empty());
+
+        // One that ends every connection is given up, and only that one.
+        ask(&w, &ops, &keys, Change { flagged: Some(true), ..Default::default() });
+        let bad = |c: &str| {
+            if c.contains("STORE 1:3 ") || c.contains("STORE 1 ") { Say::Bye } else { Say::Ok(String::new()) }
+        };
+        let mut tries = 0;
+        while against(&mut w, bad).1.is_err() {
+            tries += 1;
+            assert!(tries < 10, "it gives up");
+        }
+        let told = applied(&events);
+        assert_eq!(
+            told.iter().map(|(k, e)| (*k, e.is_some())).collect::<Vec<_>>(),
+            [(keys[0], true), (keys[1], false), (keys[2], false)]
+        );
+    }
+
     async fn session(a: &Account, pw: &str) -> Session {
         connect(a, &Login::Password(pw.into())).await.expect("test login")
     }
@@ -2226,6 +2651,58 @@ mod tests {
             Event::Applied { error, row, .. } => assert!(error.is_none() && row.is_none(), "{error:?}"),
             _ => unreachable!(),
         }
+
+        // Many at once: read and archived, then trashed, then deleted.
+        rt.block_on(async {
+            let mut s = session(&account, pw).await;
+            for i in 0..30 {
+                let raw = seed("Digest", "News.", "list@example.org", &format!("<many{i}@example.org>"), "", false);
+                s.append("INBOX", Some("()"), None, raw).await.expect("append");
+            }
+            let _ = s.logout().await;
+        });
+        h.send(Op::Refresh);
+        let many = |role: &str| -> Vec<i64> {
+            let rows = cache.messages(&user).unwrap();
+            rows.iter().filter(|r| r.message_id.starts_with("<many") && r.role == role).map(|r| r.id).collect()
+        };
+        let t = Instant::now();
+        while many("inbox").len() < 30 {
+            assert!(t.elapsed() < Duration::from_secs(30), "the digests didn't arrive");
+            let _ = rx.recv_timeout(Duration::from_millis(100));
+        }
+        let keys = many("inbox");
+        let all_at_once = |what: Change, name: &str| {
+            for &key in &keys {
+                h.send(Op::Change(Change { key, ..what.clone() }));
+            }
+            let mut left: HashSet<i64> = keys.iter().copied().collect();
+            while !left.is_empty() {
+                match wait(&rx, 30, name, |e| matches!(e, Event::Applied { .. })) {
+                    Event::Applied { key, error, .. } => {
+                        assert_eq!(error, None, "{name}");
+                        left.remove(&key);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        };
+        all_at_once(Change { seen: Some(true), role: Some(Role::Archive), ..Default::default() }, "archive many");
+        assert_eq!(many("archive").len(), 30, "the same rows, where they went");
+        let on_server = |mailbox: &'static str, what: &'static str| {
+            rt.block_on(async {
+                let mut s = session(&account, pw).await;
+                s.select(mailbox).await.unwrap();
+                let n = s.uid_search(what).await.unwrap().len();
+                let _ = s.logout().await;
+                n
+            })
+        };
+        assert_eq!(on_server("Archive", "SEEN SUBJECT Digest"), 30);
+        all_at_once(Change { role: Some(Role::Trash), ..Default::default() }, "trash many");
+        assert_eq!((many("trash").len(), on_server("Trash", "SUBJECT Digest")), (30, 30));
+        all_at_once(Change { expunge: true, ..Default::default() }, "delete many");
+        assert_eq!((many("trash").len(), on_server("Trash", "ALL")), (0, 0));
 
         // The attachment, fetched and decoded.
         let dest = tmp.join("notes.txt");

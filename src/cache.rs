@@ -10,6 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::data::{Addr, Role};
 use crate::flowed::Flow;
 use crate::mime::Part;
+use crate::sync::Change;
 
 /// Bumped when what the cache keeps changes enough to fetch it again.
 const VERSION: i64 = 2;
@@ -56,6 +57,11 @@ CREATE INDEX IF NOT EXISTS messages_by_date ON messages (account, has_body, date
 CREATE TABLE IF NOT EXISTS synced (
     account TEXT PRIMARY KEY,
     at      INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS unsent (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    account TEXT NOT NULL,
+    change  TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS signed (
     message_id TEXT PRIMARY KEY
@@ -292,7 +298,8 @@ impl Cache {
         if version < VERSION {
             conn.execute_batch(
                 "DROP TABLE IF EXISTS messages; DROP TABLE IF EXISTS folders; DROP TABLE IF EXISTS search; \
-                 DROP TABLE IF EXISTS pending; DROP TABLE IF EXISTS contacts;",
+                 DROP TABLE IF EXISTS pending; DROP TABLE IF EXISTS contacts; \
+                 DROP TABLE IF EXISTS unsent;",
             )?;
             conn.pragma_update(None, "user_version", VERSION)?;
         }
@@ -580,8 +587,52 @@ impl Cache {
         tx.execute("DELETE FROM messages WHERE account = ?1", [account])?;
         tx.execute("DELETE FROM folders WHERE account = ?1", [account])?;
         tx.execute("DELETE FROM synced WHERE account = ?1", [account])?;
+        tx.execute("DELETE FROM unsent WHERE account = ?1", [account])?;
         tx.commit()?;
         Ok(ids)
+    }
+
+    // ── changes on their way to the server ──────────────────────────────
+
+    /// Keep changes until the server has them; each gets its id here.
+    pub fn keep_changes(&self, account: &str, changes: &mut [Change]) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut ids = Vec::with_capacity(changes.len());
+        {
+            let mut st = tx.prepare("INSERT INTO unsent (account, change) VALUES (?1, ?2)")?;
+            for c in changes.iter() {
+                let text = serde_json::to_string(c).map_err(|e| rusqlite::Error::ToSqlConversionFailure(e.into()))?;
+                ids.push(st.insert(params![account, text])?);
+            }
+        }
+        tx.commit()?;
+        for (c, id) in changes.iter_mut().zip(ids) {
+            c.id = id;
+        }
+        Ok(())
+    }
+
+    /// Changes the server doesn't have yet, in the order they were made.
+    pub fn unsent(&self, account: &str) -> rusqlite::Result<Vec<Change>> {
+        let mut st = self.conn.prepare("SELECT id, change FROM unsent WHERE account = ?1 ORDER BY id")?;
+        let rows = st.query_map([account], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, text) = row?;
+            if let Ok(c) = serde_json::from_str::<Change>(&text) {
+                out.push(Change { id, ..c });
+            }
+        }
+        Ok(out)
+    }
+
+    /// The server has these, or won't take them.
+    pub fn done_with(&self, changes: &[Change]) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for c in changes.iter().filter(|c| c.id != 0) {
+            tx.execute("DELETE FROM unsent WHERE id = ?1", [c.id])?;
+        }
+        tx.commit()
     }
 
     /// When an account was last wholly up to date (seconds since 1970).
@@ -790,6 +841,24 @@ mod tests {
         assert_eq!(c.find("me@example.org", "Archive", 7).unwrap().map(|m| m.id), Some(b));
         assert_eq!(c.clear_mailbox("me@example.org", "INBOX").unwrap(), vec![a]);
         assert!(c.search(&["bread".into()]).is_empty());
+    }
+
+    #[test]
+    fn changes_are_kept_until_the_server_has_them() {
+        let c = Cache::memory();
+        let mut made = vec![
+            Change { key: 4, seen: Some(true), ..Default::default() },
+            Change { key: 2, role: Some(Role::Archive), add_labels: vec!["Travel".into()], ..Default::default() },
+        ];
+        c.keep_changes("me@example.org", &mut made).unwrap();
+        c.keep_changes("you@example.org", &mut [Change { key: 9, expunge: true, ..Default::default() }]).unwrap();
+        assert!(made.iter().all(|c| c.id != 0));
+        assert_eq!(c.unsent("me@example.org").unwrap(), made, "as they were, in order");
+        c.done_with(&made[..1]).unwrap();
+        assert_eq!(c.unsent("me@example.org").unwrap(), made[1..]);
+        c.forget_account("me@example.org").unwrap();
+        assert!(c.unsent("me@example.org").unwrap().is_empty());
+        assert_eq!(c.unsent("you@example.org").unwrap().len(), 1);
     }
 
     #[test]

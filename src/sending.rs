@@ -361,9 +361,9 @@ impl App {
                 {
                     self.store.messages[o].replied = true;
                     *live.pending.entry(item.reply_key).or_default() += 1;
-                    live.send(
+                    live.change(
                         account,
-                        Op::Change(Change { key: item.reply_key, answered: Some(true), ..Default::default() }),
+                        vec![Change { key: item.reply_key, answered: Some(true), ..Default::default() }],
                     );
                 }
                 self.toast(format!("Sent to {who}"));

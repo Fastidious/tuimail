@@ -226,6 +226,16 @@ impl Live {
             self.index.insert(row.id, id);
             store.messages.push(to_message(&row, i, id, &a.address));
         }
+        // What hadn't reached the server when tuimail last closed still
+        // counts, and goes once the account's worker starts.
+        for c in self.cache.unsent(&a.address).unwrap_or_default() {
+            let Some(&id) = self.index.get(&c.key) else { continue };
+            take_on(&mut store.messages[id], &c);
+            *self.pending.entry(c.key).or_default() += 1;
+            if c.expunge {
+                self.gone.insert(c.key);
+            }
+        }
         let synced =
             self.cache.synced(&a.address).and_then(|t| DateTime::from_timestamp(t, 0)).map(|t| t.with_timezone(&Local));
         self.synced.push(synced);
@@ -324,11 +334,34 @@ impl Live {
     pub fn start_with(&mut self, i: usize, secret: sync::Secret) {
         let a = self.accounts[i].clone();
         self.handles[i] = Some(sync::spawn(i, a, secret, self.tx.clone()));
+        self.send_unsent(i);
+    }
+
+    /// Give an account's new worker the changes no worker finished.
+    fn send_unsent(&self, i: usize) {
+        for c in self.cache.unsent(&self.accounts[i].address).unwrap_or_default() {
+            self.send(i, Op::Change(c));
+        }
+    }
+
+    /// Send changes to the server, keeping them until it has them.
+    pub fn change(&mut self, account: usize, mut changes: Vec<Change>) {
+        if let Err(e) = self.cache.keep_changes(&self.accounts[account].address, &mut changes) {
+            crate::note!("account {account}: couldn't keep {} changes: {e}", changes.len());
+        }
+        for c in changes {
+            self.send(account, Op::Change(c));
+        }
     }
 
     /// Ask every worker to finish what it's doing and log out, waiting up
-    /// to `wait` for them.
+    /// to `wait` for them. Changes that don't get done in that time are
+    /// made when the account next starts.
     pub fn shutdown(&mut self, wait: Duration) {
+        // There's no undoing these any more.
+        for (_, account, c) in std::mem::take(&mut self.delayed) {
+            self.change(account, vec![c]);
+        }
         let threads: Vec<_> = self
             .handles
             .iter_mut()
@@ -365,6 +398,22 @@ impl Live {
         }
         &self.fts.as_ref().expect("just set").1
     }
+}
+
+/// Show a change the server doesn't have yet.
+fn take_on(m: &mut Message, c: &Change) {
+    if let Some(seen) = c.seen {
+        m.unread = !seen;
+    }
+    m.flagged = c.flagged.unwrap_or(m.flagged);
+    m.replied = c.answered.unwrap_or(m.replied);
+    m.folder = c.role.unwrap_or(m.folder);
+    if let Some(mailbox) = &c.mailbox {
+        m.mailbox = mailbox.clone();
+    }
+    m.labels.retain(|l| !c.remove_labels.contains(l) && !c.add_labels.contains(l));
+    m.labels.extend(c.add_labels.iter().cloned());
+    m.deleted |= c.expunge;
 }
 
 /// What changed between a snapshot and the message now, as a server change.
@@ -471,6 +520,7 @@ impl App {
     /// Send what changed on these messages to their servers.
     pub fn push_changes(&mut self, before: &[(usize, Snapshot)]) {
         let Some(live) = self.live.as_mut() else { return };
+        let mut changes: HashMap<usize, Vec<Change>> = HashMap::new();
         for (i, snap) in before {
             let m = &self.store.messages[*i];
             if m.key == 0 || !live.is_remote(m.account) {
@@ -491,8 +541,11 @@ impl App {
             if c.expunge {
                 live.delayed.push((Instant::now() + EXPUNGE_AFTER, m.account, c));
             } else {
-                live.send(m.account, Op::Change(c));
+                changes.entry(m.account).or_default().push(c);
             }
+        }
+        for (account, changes) in changes {
+            live.change(account, changes);
         }
     }
 
@@ -515,9 +568,13 @@ impl App {
             let now = Instant::now();
             let (due, wait): (Vec<_>, Vec<_>) = live.delayed.drain(..).partition(|(t, _, _)| *t <= now);
             live.delayed = wait;
+            let mut changes: HashMap<usize, Vec<Change>> = HashMap::new();
             for (_, account, c) in due {
                 live.gone.insert(c.key);
-                live.send(account, Op::Change(c));
+                changes.entry(account).or_default().push(c);
+            }
+            for (account, changes) in changes {
+                live.change(account, changes);
             }
         }
         changed |= self.run_outbox();
@@ -1335,6 +1392,47 @@ pub(crate) mod tests {
         tx.send(Event::Rows { account: 0, rows: vec![unread(8, "x")] }).unwrap();
         app.pump();
         assert!(app.take_notices().is_empty());
+    }
+
+    #[test]
+    fn changes_the_server_missed_are_there_next_time() {
+        let (mut app, tx) = live_app();
+        let live = app.live.as_mut().unwrap();
+        let mut rows = vec![row(0, 1, "inbox", "INBOX", "One"), row(0, 2, "trash", "Trash", "Two")];
+        for r in &mut rows {
+            r.flags.clear();
+            r.id = live.cache.put(r).unwrap();
+        }
+        let keys: Vec<i64> = rows.iter().map(|r| r.id).collect();
+        tx.send(Event::Rows { account: 0, rows }).unwrap();
+        app.pump();
+        // Read and archive one; delete the other for good. No worker runs,
+        // and tuimail closes before the time to undo that is up.
+        let before: Vec<(usize, Snapshot)> = (0..2).map(|i| (i, Snapshot::of(&app.store.messages[i]))).collect();
+        let m = &mut app.store.messages;
+        (m[0].unread, m[0].folder, m[1].deleted) = (false, Role::Archive, true);
+        app.push_changes(&before);
+        let mut live = app.live.take().unwrap();
+        assert_eq!(live.cache.unsent("me@example.org").unwrap().len(), 1, "the delete can still be undone");
+        live.shutdown(Duration::ZERO);
+
+        // Open again: they show as they were left, and go to the server.
+        let (store, mut live) = Live::for_test_with(live.cache, live.accounts);
+        let (one, two) = (&store.messages[live.index[&keys[0]]], &store.messages[live.index[&keys[1]]]);
+        assert!(!one.unread && one.folder == Role::Archive && two.deleted);
+        assert!(keys.iter().all(|k| live.pending[k] == 1), "until the server has them, its news is stale");
+        let (ops, mut got) = tokio::sync::mpsc::unbounded_channel();
+        live.handles[0] = Some(crate::sync::Handle { ops, mail: None, thread: None });
+        live.send_unsent(0);
+        let mut sent = Vec::new();
+        while let Ok(Op::Change(c)) = got.try_recv() {
+            sent.push(c);
+        }
+        assert_eq!(
+            sent.iter().map(|c| (c.key, c.seen, c.role, c.expunge)).collect::<Vec<_>>(),
+            [(keys[0], Some(true), Some(Role::Archive), false), (keys[1], None, None, true)]
+        );
+        assert!(sent.iter().all(|c| c.id != 0), "so the worker can say they're done");
     }
 
     #[test]
