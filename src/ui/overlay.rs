@@ -178,6 +178,10 @@ fn account(
         }
         help.extend(fmt::wrap(f.provider().password_help(), inner as usize).into_iter().take(2).map(|l| (l, quiet)));
     }
+    if f.signin.is_none() && !f.lookup.note.is_empty() {
+        let note = fmt::wrap(&f.lookup.note, inner as usize).into_iter().map(|l| (l, fg(p.fg)));
+        help.splice(0..0, note);
+    }
     let about = f.describe();
     let about_rows = if about.is_empty() { 0 } else { fmt::wrap(&about, inner as usize).len().min(2) as u16 };
     // Inside the border: the intro and a gap, the fields and a gap, the

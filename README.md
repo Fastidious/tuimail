@@ -63,11 +63,15 @@ password. It checks that it can both read and send with them, keeps the
 password in the system keychain (macOS Keychain, or the Secret Service on
 Linux: GNOME Keyring, KWallet) and adds the account to your config file.
 Gmail and iCloud need an app password, made in your account's security
-settings; the window says where. For an address on a domain of its own, the
-window asks who hosts the mail: pick iCloud, Gmail (Google Workspace) or
-Outlook.com with **← →** and there are no servers to fill in. For iCloud with
+settings; the window says where. For an address on a domain of its own,
+tuimail looks the domain up: if iCloud, Gmail (Google Workspace) or
+Outlook.com has its mail, that's picked for you, and otherwise the servers
+the domain publishes are filled in (from its DNS, or its autoconfig file over
+HTTPS). Only the domain is sent, never your address, and nothing found is
+connected to until you press Enter, so check it first. **← →** on the service
+changes it. For iCloud with
 your own domain, the username is your @icloud.com address, which is the one
-Apple signs you in with. For any other server, give the IMAP server's name.
+Apple signs you in with. For a server that wasn't found, give the IMAP server's name.
 The SMTP server is guessed from it (imap.example.com → smtp.example.com)
 unless you give one.
 

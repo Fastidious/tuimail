@@ -28,6 +28,7 @@ mod keys;
 mod lists;
 mod live;
 mod log;
+mod lookup;
 mod markdown;
 mod mend;
 mod mime;

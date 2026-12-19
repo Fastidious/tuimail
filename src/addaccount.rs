@@ -11,6 +11,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::account::{Account, AccountConfig, Login, Provider, keychain};
 use crate::app::{App, Overlay};
 use crate::editor::{LineInput, Outcome};
+use crate::lookup::Found;
 use crate::oauth;
 use crate::sync::Secret;
 
@@ -36,6 +37,20 @@ pub const SERVICES: [(Provider, &str); 4] = [
 /// What a check found: for a Microsoft sign-in, its tokens.
 type Checked = Result<Option<oauth::Tokens>, String>;
 
+/// What looking the address's domain up has come to.
+#[derive(Default)]
+pub struct Lookup {
+    /// The domain asked about last.
+    domain: String,
+    coming: Option<Receiver<Found>>,
+    /// What it filled in, to take out again for another domain.
+    filled: Vec<(usize, String)>,
+    /// It picked the service, rather than you.
+    picked: bool,
+    /// What to say about it.
+    pub note: String,
+}
+
 pub struct AccountForm {
     pub inputs: [LineInput; 8],
     pub field: usize,
@@ -50,6 +65,7 @@ pub struct AccountForm {
     pub signin: Option<(oauth::Pending, Instant)>,
     /// The browser didn't open: the page has to be opened by hand.
     pub no_browser: bool,
+    pub lookup: Lookup,
 }
 
 impl AccountForm {
@@ -63,6 +79,7 @@ impl AccountForm {
             checking: None,
             signin: None,
             no_browser: false,
+            lookup: Lookup::default(),
         }
     }
 
@@ -80,6 +97,8 @@ impl AccountForm {
         }
         f.service = a.provider;
         f.settled = true;
+        // It has its servers: nothing to look for.
+        f.lookup.domain = f.domain();
         f.field = if a.provider == Provider::Outlook { ADDRESS } else { PASSWORD };
         f
     }
@@ -104,6 +123,66 @@ impl AccountForm {
 
     fn has_domain(&self) -> bool {
         self.address().split_once('@').is_some_and(|(_, domain)| !domain.is_empty())
+    }
+
+    fn domain(&self) -> String {
+        self.address().rsplit_once('@').map(|(_, d)| d.to_ascii_lowercase()).unwrap_or_default()
+    }
+
+    /// The domain to look up, once it's been typed and unless it's a
+    /// service's own.
+    fn next_lookup(&mut self) -> Option<String> {
+        let domain = self.domain();
+        if self.field == ADDRESS || domain.is_empty() || domain == self.lookup.domain {
+            return None;
+        }
+        // What was found for another domain goes.
+        let old = std::mem::take(&mut self.lookup);
+        for (i, text) in old.filled {
+            if self.inputs[i].text() == text {
+                self.inputs[i].set("");
+            }
+        }
+        if old.picked {
+            self.service = Provider::Imap;
+        }
+        self.lookup.domain = domain.clone();
+        self.known().is_none().then_some(domain)
+    }
+
+    /// Take in what was found, unless you've said already.
+    fn take_found(&mut self, found: Found) {
+        self.lookup.note.clear();
+        if self.service != Provider::Imap || !self.inputs[SERVER].is_empty() {
+            return;
+        }
+        let domain = &self.lookup.domain;
+        self.lookup.note = match found {
+            Found::Nothing => format!("{domain} doesn't say which servers it uses."),
+            Found::Service(p) => {
+                let note = format!("{} has the mail of {domain}, so that's picked.", p.name());
+                self.service = p;
+                self.lookup.picked = true;
+                self.error = None;
+                if !self.fields().contains(&self.field) {
+                    self.field = SERVICE;
+                }
+                note
+            }
+            Found::Servers(s) => {
+                let note = format!("These are the servers {domain} gives. Check them before you go on.");
+                let login = if s.short_login { self.address() } else { String::new() };
+                let login = login.rsplit_once('@').map(|(l, _)| l.to_string()).unwrap_or_default();
+                for (i, text) in [(SERVER, s.imap), (SMTP, s.smtp), (USERNAME, login)] {
+                    if !text.is_empty() && self.inputs[i].is_empty() {
+                        self.inputs[i].set(&text);
+                        self.lookup.filled.push((i, text));
+                    }
+                }
+                self.error = None;
+                note
+            }
+        };
     }
 
     /// iCloud with a domain of your own: Apple signs you in with your
@@ -149,6 +228,10 @@ impl AccountForm {
         self.error = None;
         self.signin = None;
         self.no_browser = false;
+        // Your choice, whatever the lookup says.
+        self.lookup.coming = None;
+        self.lookup.picked = false;
+        self.lookup.note.clear();
     }
 
     /// What the sending server will be if you leave it blank.
@@ -282,6 +365,23 @@ impl App {
                 }
             }
         }
+        self.look_up();
+    }
+
+    /// Look the address's domain up, once it's been typed.
+    fn look_up(&mut self) {
+        let Some(Overlay::Account(f)) = self.overlay.as_mut() else { return };
+        let Some(domain) = f.next_lookup() else { return };
+        // Tests and screenshots don't go online.
+        if crate::app::STAY_INSIDE.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        f.lookup.note = format!("Looking {domain} up…");
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::lookup::find(&domain));
+        });
+        f.lookup.coming = Some(rx);
     }
 
     pub fn paste_account(&mut self, text: &str) {
@@ -408,6 +508,21 @@ impl App {
 
     /// Called each tick: finish adding once the server said yes.
     pub fn poll_account(&mut self) {
+        // What the domain says about its servers. Not while they're being
+        // checked: what's saved has to be what was tried.
+        if let Some(Overlay::Account(f)) = self.overlay.as_mut()
+            && f.checking.is_none()
+            && f.signin.is_none()
+            && let Some(rx) = &f.lookup.coming
+        {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                found => {
+                    f.lookup.coming = None;
+                    f.take_found(found.unwrap_or(Found::Nothing));
+                }
+            }
+        }
         // The browser came back to tuimail by itself.
         let back = match self.overlay.as_mut() {
             Some(Overlay::Account(f)) if f.checking.is_none() => {
@@ -610,6 +725,69 @@ mod tests {
         // The password next, not the check.
         app.submit_account();
         assert_eq!(shown(&app).field, PASSWORD);
+    }
+
+    #[test]
+    fn what_the_domain_says_is_filled_in() {
+        use crate::lookup::Servers;
+        let typed = |address: &str| {
+            let mut f = form(address);
+            f.field = ADDRESS;
+            assert_eq!(f.next_lookup(), None, "not while it's being typed");
+            f.step(1);
+            f
+        };
+        assert_eq!(typed("ann@gmail.com").next_lookup(), None, "it says so itself");
+        let mut f = typed("ann@Example.org");
+        assert_eq!(f.next_lookup().as_deref(), Some("example.org"));
+        assert_eq!(f.next_lookup(), None, "once");
+        let servers =
+            Servers { imap: "mx.example.org:993".into(), smtp: "mx.example.org:587".into(), short_login: true };
+        f.take_found(Found::Servers(servers.clone()));
+        let a = Account::from_config(&f.config()).unwrap();
+        assert_eq!((a.host.as_str(), a.smtp_host.as_str(), a.smtp_port), ("mx.example.org", "mx.example.org", 587));
+        assert_eq!((a.username.as_str(), a.smtp_tls), ("ann", false));
+        // Another domain: what was filled in goes, what you typed stays.
+        f.inputs[SMTP].set("out.example.org");
+        f.inputs[ADDRESS].set("ann@example.net");
+        assert_eq!(f.next_lookup().as_deref(), Some("example.net"));
+        assert!(f.inputs[SERVER].is_empty() && f.inputs[USERNAME].is_empty());
+        assert_eq!(f.inputs[SMTP].text(), "out.example.org");
+        // A service it knows is picked, and let go for the next domain.
+        f.field = SERVER;
+        f.take_found(Found::Service(Provider::ICloud));
+        assert_eq!((f.provider(), f.field), (Provider::ICloud, SERVICE), "{}", f.lookup.note);
+        f.inputs[ADDRESS].set("ann@example.com");
+        assert!(f.next_lookup().is_some() && f.provider() == Provider::Imap);
+        // What you've said already counts for more.
+        f.inputs[SERVER].set("mine.example.com");
+        f.take_found(Found::Servers(servers));
+        assert_eq!(f.inputs[SERVER].text(), "mine.example.com");
+        f.pick_service(1);
+        f.take_found(Found::Service(Provider::Gmail));
+        assert_eq!(f.provider(), Provider::ICloud);
+    }
+
+    #[test]
+    fn what_was_found_is_said() {
+        use crate::ui::tests::render_text;
+        let mut app = crate::app::tests::app();
+        app.open_add_account();
+        let Some(Overlay::Account(f)) = app.overlay.as_mut() else { panic!("it's open") };
+        f.inputs[ADDRESS].set("ann@example.org");
+        f.field = ADDRESS;
+        f.step(1);
+        f.next_lookup();
+        let imap = "imap.example.org:993".to_string();
+        f.take_found(Found::Servers(crate::lookup::Servers { imap, ..Default::default() }));
+        for (w, h) in [(100, 30), (64, 24)] {
+            let shown = render_text(&mut app, w, h);
+            assert!(
+                shown.contains("imap.example.org:993") && shown.contains("the servers example.org gives"),
+                "{shown}"
+            );
+            assert!(shown.contains("App password") && shown.contains("Esc"), "{shown}");
+        }
     }
 
     #[test]
