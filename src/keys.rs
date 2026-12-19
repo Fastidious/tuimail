@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 pub enum Action {
     Quit,
     Help,
+    About,
     Palette,
     NextTheme,
     NextIcons,
@@ -74,9 +75,10 @@ pub enum Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 52] = [
+    pub const ALL: [Action; 53] = [
         Action::Quit,
         Action::Help,
+        Action::About,
         Action::Palette,
         Action::NextTheme,
         Action::NextIcons,
@@ -134,6 +136,7 @@ impl Action {
         match self {
             Action::Quit => "quit",
             Action::Help => "help",
+            Action::About => "about",
             Action::Palette => "palette",
             Action::NextTheme => "next_theme",
             Action::NextIcons => "next_icons",
@@ -192,6 +195,7 @@ impl Action {
         match self {
             Action::Quit => "Quit",
             Action::Help => "Show keys",
+            Action::About => "About",
             Action::Palette | Action::WritingPalette => "Command palette",
             Action::NextTheme => "Next theme",
             Action::NextIcons => "Next icon set",
@@ -248,6 +252,7 @@ impl Action {
         match self {
             Action::Quit
             | Action::Help
+            | Action::About
             | Action::NextTheme
             | Action::NextIcons
             | Action::NextDepth

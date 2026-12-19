@@ -320,7 +320,8 @@ they're for; type and the best matches come first. An action that switches
 something says what's in effect now, beside its key: the theme, flat or
 threaded, text or HTML. While writing, **Ctrl+K** deletes to the end of the
 line and **Ctrl+X** opens the palette, with what applies to the draft.
-**F1** lists every key, taken from your own bindings.
+**F1** lists every key, taken from your own bindings, and **Ctrl+K › About**
+says which version this is.
 
 - **↑ ↓ PgUp PgDn** move · **Tab** next pane · **Enter** opens (a draft opens for editing)
 - **Type** to filter the list · **Esc** clears the filter or goes back

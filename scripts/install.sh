@@ -14,6 +14,10 @@ set -eu
 cd "$(dirname "$0")/.."
 bin_dir=${TUIMAIL_BIN_DIR:-"$HOME/.local/bin"}
 
+# About shows the commit, with "-dirty" when there are changes on top of it.
+TUIMAIL_COMMIT=$(git describe --always --dirty --exclude='*' 2>/dev/null || true)
+export TUIMAIL_COMMIT
+
 cargo build --release --locked
 built=${CARGO_TARGET_DIR:-target}/release/tuimail
 

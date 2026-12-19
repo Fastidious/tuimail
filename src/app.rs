@@ -179,7 +179,7 @@ const SECTIONS: &[(&str, &[Action])] = &[
     ("View", &[Action::ToggleThreads, Action::ToggleSidebar, Action::NextTheme, Action::NextIcons, Action::NextDepth]),
     ("Accounts", &[Action::Sync, Action::AddAccount, Action::AccountSettings, Action::SignIn, Action::RemoveAccount]),
     ("PGP", &[Action::PgpKeys, Action::MakeKey, Action::ImportKey, Action::ExportKey, Action::BackupKey]),
-    ("tuimail", &[Action::Help, Action::Quit]),
+    ("tuimail", &[Action::Help, Action::About, Action::Quit]),
 ];
 
 pub struct Palette {
@@ -231,6 +231,8 @@ pub struct Files {
 pub enum Overlay {
     /// The keys reference, at a page.
     Help(usize),
+    /// What tuimail is, and which version.
+    About,
     Palette(Palette),
     Pick(Picker),
     Files(Files),
@@ -965,6 +967,7 @@ impl App {
                 self.quit = true;
             }
             Action::Help => self.overlay = Some(Overlay::Help(0)),
+            Action::About => self.overlay = Some(Overlay::About),
             Action::Palette | Action::WritingPalette => self.open_palette(),
             Action::NextTheme => {
                 self.theme = (self.theme + 1) % THEMES.len();
@@ -2183,7 +2186,7 @@ impl App {
                 f.input.insert_str(text);
                 self.refresh_overlay();
             }
-            Some(Overlay::Help(_)) => {}
+            Some(Overlay::Help(_) | Overlay::About) => {}
             Some(Overlay::Account(_)) => self.paste_account(text),
             Some(Overlay::Ask(a)) => a.input.insert_str(text.trim()),
             None => {
@@ -2256,6 +2259,7 @@ impl App {
             },
             Overlay::Palette(p) => match ev.code {
                 KeyCode::Esc => self.overlay = None,
+            Overlay::About => self.overlay = None,
                 _ if palette_key => self.overlay = None,
                 KeyCode::Up => p.sel = p.sel.saturating_sub(1),
                 KeyCode::Down => p.sel = (p.sel + 1).min(p.items.len().saturating_sub(1)),
@@ -2478,10 +2482,12 @@ impl App {
                     }
                     let enter = KeyEvent::new(KeyCode::Enter, none);
                     self.key_overlay(&enter, Key::new(KeyCode::Enter, none));
-                } else if !self.hits.overlay_area.contains(pos) || matches!(self.overlay, Some(Overlay::Help(_))) {
+                } else if !self.hits.overlay_area.contains(pos)
+                    || matches!(self.overlay, Some(Overlay::Help(_) | Overlay::About))
+                {
                     self.overlay = None;
                 }
-            } else if scroll != 0 {
+            } else if scroll != 0 && !matches!(self.overlay, Some(Overlay::About)) {
                 let code = if scroll > 0 { KeyCode::Down } else { KeyCode::Up };
                 // Text goes by three lines at a time, as in the reader.
                 let lines = if matches!(self.overlay, Some(Overlay::Headers(_))) { 3 } else { 1 };
@@ -2915,6 +2921,31 @@ pub(crate) mod tests {
 
     #[test]
     fn the_palette_opens_while_writing_and_spares_the_draft() {
+    #[test]
+    fn about_says_what_this_is_and_which_version() {
+        use crate::ui::tests::render_text;
+        let mut a = app();
+        press(&mut a, "ctrl+k");
+        type_text(&mut a, "about");
+        press(&mut a, "enter");
+        assert!(matches!(a.overlay, Some(Overlay::About)));
+        let text = render_text(&mut a, 120, 40);
+        let version = format!("Version {}", crate::version());
+        for want in [" About ", env!("CARGO_PKG_DESCRIPTION"), &version, "any key closes"] {
+            assert!(text.contains(want), "no {want:?} in {text}");
+        }
+        // Scrolling on from the palette doesn't take it away; a key does.
+        let none = KeyModifiers::empty();
+        a.on_mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: 60, row: 10, modifiers: none });
+        assert!(matches!(a.overlay, Some(Overlay::About)));
+        press(&mut a, "x");
+        assert!(a.overlay.is_none() && a.filter.is_empty());
+        // It fits the smallest window there's room to draw in.
+        a.run(Action::About);
+        let text = render_text(&mut a, 40, 10);
+        assert!(text.contains(&version) && text.contains("any key closes"), "{text}");
+    }
+
         use crate::ui::tests::render_text;
         let mut a = writing("one two three");
         // Ctrl+K edits, as everywhere text is typed; Ctrl+X is the palette.

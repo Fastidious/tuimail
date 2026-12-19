@@ -134,7 +134,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
     (hits, off)
 }
 
-fn brand(buf: &mut Buffer, area: Rect, x: u16, y: u16, p: &Palette, g: &Glyphs) {
+pub(super) fn brand(buf: &mut Buffer, area: Rect, x: u16, y: u16, p: &Palette, g: &Glyphs) {
     if is_mono(p) {
         let x = paint::put(buf, area, x, y, "TUIMAIL", bold(p.strong));
         paint::put(buf, area, x + 1, y, g.cursor, fg(p.faint));

@@ -51,6 +51,9 @@ toolchain() {
 	unset CARGO_TARGET_DIR CARGO_BUILD_TARGET_DIR
 	# Keep this Mac's home directory out of the binaries' panic messages.
 	export RUSTFLAGS="--remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+	# The commit, which About shows beside the version.
+	TUIMAIL_COMMIT=$(git describe --always --dirty --exclude='*')
+	export TUIMAIL_COMMIT
 }
 
 # signing exports what .goreleaser.yml's notarize reads, having checked

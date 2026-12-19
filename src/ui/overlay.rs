@@ -6,7 +6,7 @@ use ratatui::{
     layout::{Position, Rect},
 };
 
-use super::{bold, chrome, fg, fmt, frame, headers, italic, paint, paint_sel, put_hits, surface};
+use super::{bold, chrome, fg, fmt, frame, headers, italic, paint, paint_sel, put_hits, sidebar, surface};
 use crate::app::{App, Cmd, Files, Overlay, Palette as Commands, PickKind, Picker};
 use crate::editor::LineInput;
 use crate::glyphs::Glyphs;
@@ -37,6 +37,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
             app.help_pages = pages;
             (r, None)
         }
+        Overlay::About => (about(buf, area, p, g), None),
         Overlay::Palette(c) => palette(buf, area, c, app, p, g, &mut hits),
         Overlay::Pick(k) => picker(buf, area, k, app, p, g, &mut hits),
         Overlay::Files(f) => files(buf, area, f, p, g, &mut hits),
@@ -369,6 +370,21 @@ fn key_list(
         if i == k.sel {
             paint_sel(buf, line, p, g, true, bg);
         }
+/// The name, what it is and the version.
+fn about(buf: &mut Buffer, area: Rect, p: &Palette, g: &Glyphs) -> Rect {
+    let what = concat!(env!("CARGO_PKG_DESCRIPTION"), ".");
+    let version = format!("Version {}", crate::version());
+    let w = fmt::width(what).max(fmt::width(&version)) as u16 + 6;
+    let r = window(area, w, 3);
+    frame(buf, r, p, g, "About", surface(p));
+    let inner = r.width.saturating_sub(6);
+    sidebar::brand(buf, r, r.x + 3, r.y + 2, p, g);
+    paint::put_fit(buf, r, r.x + 3, r.y + 3, what, inner, fg(p.fg));
+    paint::put_fit(buf, r, r.x + 3, r.y + 4, &version, inner, fg(p.dim));
+    paint::put_right(buf, r, r.right().saturating_sub(3), r.bottom() - 1, " any key closes ", italic(p.faint));
+    r
+}
+
         let mark = if row.mine.is_some() { g.lock } else { g.seal };
         let x = paint::put(buf, r, r.x + 3, y, mark, fg(if row.mine.is_some() { p.accent } else { p.dim }));
         paint::put_fit(buf, r, x + 1, y, &row.who, inner.saturating_sub(24), bold(p.strong));

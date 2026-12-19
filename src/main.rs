@@ -83,6 +83,16 @@ Settings live in ~/.config/tuimail/config.toml; flags win over the file.
 
 In the app: Ctrl+K commands · F1 keys · F2 next theme · Ctrl+Q quit";
 
+/// The version, with the commit it was built from when the build says
+/// (scripts/install.sh and scripts/release.sh do): "0.2.2 (abc1234)".
+fn version() -> String {
+    let v = env!("CARGO_PKG_VERSION");
+    match option_env!("TUIMAIL_COMMIT") {
+        Some(c) if !c.is_empty() => format!("{v} ({c})"),
+        _ => v.to_string(),
+    }
+}
+
 fn main() {
     if let Err(e) = start() {
         eprintln!("tuimail: {e}");
