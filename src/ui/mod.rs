@@ -32,23 +32,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     if let Some(pos) = render(f.buffer_mut(), area, app) {
         f.set_cursor_position(pos);
     }
-    unbend(f.buffer_mut());
-}
-
-/// Characters a sender could use to make text read other than it is (a
-/// right-to-left override turns "fdp.exe" around) never reach the terminal.
-fn unbend(buf: &mut Buffer) {
-    let bends = |c: char| {
-        // Joiners (U+200C, U+200D) stay: emoji like 👩‍👩‍👧 are made of them.
-        matches!(c, '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}' | '\u{061c}')
-    };
-    for cell in buf.content.iter_mut() {
-        let sym = cell.symbol();
-        if sym.chars().any(bends) {
-            let kept: String = sym.chars().filter(|&c| !bends(c)).collect();
-            cell.set_symbol(if kept.is_empty() { " " } else { &kept });
-        }
-    }
+    crate::screen::tidy(f.buffer_mut());
 }
 
 /// Paint one frame; returns where the text cursor should be, if anywhere.

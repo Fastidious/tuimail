@@ -37,6 +37,7 @@ mod oauth;
 mod openpgp;
 mod outbox;
 mod pictures;
+mod screen;
 mod seal;
 mod search;
 mod sending;
@@ -57,7 +58,7 @@ use ratatui::crossterm::{
         PushKeyboardEnhancementFlags,
     },
     execute,
-    terminal::{Clear, ClearType, supports_keyboard_enhancement},
+    terminal::{Clear, ClearType, DisableLineWrap, EnableLineWrap, supports_keyboard_enhancement},
 };
 
 use app::{App, Options, Settings};
@@ -316,7 +317,8 @@ fn start() -> io::Result<()> {
     // but on the alternate screen: some terminals (macOS Terminal) print the
     // question as text, which would otherwise be there after quitting. With
     // fewer than true colours, pictures are half-blocks.
-    let mut terminal = ratatui::init();
+    drop(ratatui::init());
+    let mut terminal = ratatui::Terminal::new(screen::Screen::new(io::stdout())).inspect_err(|_| ratatui::restore())?;
     let mut picker = images.picker();
     if app.depth != color::Depth::True
         && let Some(p) = picker.as_mut()
@@ -332,6 +334,8 @@ fn start() -> io::Result<()> {
     // Wipe whatever the questions left. Not terminal.clear(), which asks the
     // terminal where its cursor is and fails if there's no answer.
     execute!(out, Clear(ClearType::All))?;
+    // Nothing here runs past the end of a row on purpose.
+    execute!(out, DisableLineWrap)?;
     execute!(out, EnableMouseCapture, EnableBracketedPaste, EnableFocusChange, SetCursorStyle::SteadyBar)?;
     if enhanced {
         execute!(out, PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES))?;
@@ -364,7 +368,7 @@ fn start() -> io::Result<()> {
     result
 }
 
-fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> io::Result<()> {
+fn run(terminal: &mut ratatui::Terminal<screen::Screen<io::Stdout>>, app: &mut App) -> io::Result<()> {
     // Debug builds can break on purpose, to try the crash handling:
     // TUIMAIL_CRASH_TEST=screen or =sync.
     #[cfg(debug_assertions)]
@@ -413,8 +417,14 @@ fn restore_input(enhanced: bool) {
     if enhanced {
         let _ = execute!(out, PopKeyboardEnhancementFlags);
     }
-    let _ =
-        execute!(out, DisableMouseCapture, DisableBracketedPaste, DisableFocusChange, SetCursorStyle::DefaultUserShape);
+    let _ = execute!(
+        out,
+        EnableLineWrap,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        DisableFocusChange,
+        SetCursorStyle::DefaultUserShape
+    );
     let _ = out.flush();
 }
 
