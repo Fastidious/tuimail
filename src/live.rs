@@ -13,6 +13,7 @@ use crate::account::{Account, AccountConfig, Provider, keychain};
 use crate::app::{App, Snapshot};
 use crate::cache::{Cache, FolderRow, MessageRow, role_from};
 use crate::data::{self, Attachment, BodyState, Folder, Message, Role, Store};
+use crate::keys::Action;
 use crate::mime;
 use crate::oauth;
 use crate::outbox::Outbox;
@@ -971,12 +972,16 @@ impl App {
         }
     }
 
-    /// An account's sync thread that broke: say so, and let Ctrl+R start it.
+    /// An account's sync thread that broke: say so, and let checking for mail start it.
     pub fn after_crashes(&mut self) {
         let reports = crate::crash::take();
         if let Some(p) = reports.last() {
+            let again = match self.keymap.hint(Action::Sync) {
+                k if k.is_empty() => String::new(),
+                k => format!(" · {k} starts it again"),
+            };
             self.warn(format!(
-                "Syncing stopped because of a bug · a report (no mail in it) is in {} · Ctrl+R starts it again",
+                "Syncing stopped because of a bug · a report (no mail in it) is in {}{again}",
                 crate::config::shown(p)
             ));
         }
@@ -1070,8 +1075,10 @@ impl App {
                         Some(t) => text.push_str(&format!(" · last up to date {}", when_short(t, self.store.now))),
                         None => text.push_str(" · retrying"),
                     }
-                    if wide {
-                        text.push_str(" · Ctrl+R tries now");
+                    // The key doesn't work from the compose window.
+                    let k = self.keymap.hint(Action::Sync);
+                    if wide && !k.is_empty() && self.compose.is_none() {
+                        text.push_str(&format!(" · {k} tries now"));
                     }
                     return (text, true, false);
                 }
@@ -1557,6 +1564,15 @@ pub(crate) mod tests {
         assert!(app.live.as_ref().unwrap().offline_since[0].is_some());
         let frame = crate::ui::tests::render_text(&mut app, 120, 30);
         assert!(frame.contains("offline"), "the sidebar says so too");
+
+        // The key it names is the one that checks for mail, where that works.
+        assert!(text.ends_with(" · F5 tries now"), "{text}");
+        app.run(Action::New);
+        assert!(!app.sync_summary(true).0.contains("tries now"), "not while writing");
+        app.compose = None;
+        let keys = |k: &str| [("check_mail".to_string(), crate::keys::KeyList::One(k.into()))].into();
+        assert!(app.keymap.apply(&keys("f9")).is_empty());
+        assert!(app.sync_summary(true).0.ends_with(" · F9 tries now"));
     }
 
     #[test]
@@ -1571,9 +1587,10 @@ pub(crate) mod tests {
         crate::crash::add(std::path::PathBuf::from("/tmp/crash-test.txt"));
         app.tick();
         let live = app.live.as_ref().unwrap();
-        assert!(live.handles[0].is_none(), "Ctrl+R can start it again");
+        assert!(live.handles[0].is_none(), "F5 can start it again");
         assert_eq!(live.states[0], State::Offline("stopped after a bug".into()));
-        assert!(app.toast.as_ref().unwrap().0.contains("a report (no mail in it)"));
+        let said = &app.toast.as_ref().unwrap().0;
+        assert!(said.contains("a report (no mail in it)") && said.ends_with(" · F5 starts it again"), "{said}");
     }
 }
 

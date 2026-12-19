@@ -2,7 +2,7 @@
 //! report is written that holds no mail, for a bug report.
 //!
 //! A break in an account's sync thread leaves the rest running: that
-//! account stops, the screen says so, and Ctrl+R starts it again.
+//! account stops, the screen says so, and F5 starts it again.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
