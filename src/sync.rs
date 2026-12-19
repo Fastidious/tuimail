@@ -12,7 +12,7 @@ use async_imap::extensions::idle::IdleResponse;
 use async_imap::types::{Fetch, Flag, Mailbox, NameAttribute};
 use futures::TryStreamExt;
 use imap_proto::rfc4315::UidSetMember;
-use imap_proto::{Response, ResponseCode, SectionPath, Status};
+use imap_proto::{MailboxDatum, Response, ResponseCode, SectionPath, Status};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::account::{Account, Login};
@@ -40,6 +40,14 @@ pub enum Op {
     Body(i64),
     /// Fetch every header of a message, to show them.
     Headers(i64),
+    /// Find the messages with all these words, in Trash and Spam too if
+    /// `bins`. `left` is the folders still to look in, once it's begun.
+    Search {
+        id: u64,
+        words: Vec<String>,
+        bins: bool,
+        left: Option<Vec<String>>,
+    },
     /// Fetch an attachment into `dest`.
     Attachment {
         key: i64,
@@ -190,6 +198,15 @@ pub enum Event {
     BodyFailed {
         key: i64,
         error: String,
+    },
+    /// Messages here with the words of `Op::Search`, from one more folder;
+    /// `done` once there are no others.
+    Found {
+        account: usize,
+        id: u64,
+        keys: Vec<i64>,
+        done: bool,
+        error: Option<String>,
     },
     /// A message's whole header block, as it was sent.
     Headers {
@@ -495,6 +512,20 @@ async fn connect(account: &Account, how: &Login) -> Result<Session, Fail> {
 
 fn quote(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// What to ask a server for messages with all these words.
+fn search_for(words: &[String], gmail: bool) -> String {
+    let plain = |w: &String| w.replace(|c: char| c.is_control() || c == '"', " ");
+    let what = if gmail {
+        // Gmail's own index, quicker than reading everything; the quotes
+        // keep a word from being one of its operators.
+        let all: Vec<String> = words.iter().map(|w| format!("\"{}\"", plain(w))).collect();
+        format!("X-GM-RAW {}", quote(&all.join(" ")))
+    } else {
+        words.iter().map(|w| format!("TEXT {}", quote(&plain(w)))).collect::<Vec<_>>().join(" ")
+    };
+    if what.is_ascii() { what } else { format!("CHARSET UTF-8 {what}") }
 }
 
 /// The list's line for a message: the start of its text.
@@ -818,6 +849,33 @@ async fn idle(s: Session, ops: &mut UnboundedReceiver<Op>, dur: Duration) -> Res
     Ok((s, wake))
 }
 
+/// The server's reason for not doing a command, or which one it was.
+fn turned_down(why: Option<&str>, cmd: &str) -> Fail {
+    let what = cmd.split(' ').take(2).collect::<Vec<_>>().join(" ");
+    Fail::No(format!("server said no: {}", why.unwrap_or(&what)))
+}
+
+/// UID SEARCH. The library's own takes a refusal for "none of them", and
+/// mail would be taken for gone on the strength of it.
+async fn search_uids(s: &mut Session, query: &str) -> Result<HashSet<u32>, Fail> {
+    let cmd = format!("UID SEARCH {query}");
+    let id = s.run_command(&cmd).await?;
+    let mut found = HashSet::new();
+    loop {
+        let Some(res) = s.read_response().await? else { return Err(Fail::Net("connection lost".into())) };
+        match res.parsed() {
+            Response::Done { tag, status, outcome } if *tag == id => {
+                return match status {
+                    Status::Ok => Ok(found),
+                    _ => Err(turned_down(outcome.information.as_deref(), &cmd)),
+                };
+            }
+            Response::MailboxData(MailboxDatum::Search(uids)) => found.extend(uids.iter().copied()),
+            _ => {}
+        }
+    }
+}
+
 /// Run a command and gather COPYUID / APPENDUID codes from its responses.
 async fn run_codes(s: &mut Session, cmd: &str) -> Result<Vec<(u32, u32)>, Fail> {
     let id = s.run_command(cmd).await?;
@@ -850,13 +908,7 @@ async fn run_codes(s: &mut Session, cmd: &str) -> Result<Vec<(u32, u32)>, Fail> 
                 take(&outcome.code, &mut map);
                 return match status {
                     Status::Ok => Ok(map),
-                    _ => Err(Fail::No(format!(
-                        "server said no: {}",
-                        outcome
-                            .information
-                            .as_deref()
-                            .unwrap_or(cmd.split(' ').take(2).collect::<Vec<_>>().join(" ").as_str())
-                    ))),
+                    _ => Err(turned_down(outcome.information.as_deref(), cmd)),
                 };
             }
             Response::Data { status: Status::Ok, outcome } => take(&outcome.code, &mut map),
@@ -1130,6 +1182,7 @@ impl Worker {
                         return Err(Fail::Net(e));
                     }
                 },
+                Op::Search { id, words, bins, left } => self.search(s, id, words, bins, left).await?,
                 Op::Attachment { key, section, dest, purpose } => {
                     let result = self.fetch_attachment(s, key, &section, &dest).await;
                     let lost = matches!(result, Err(Fail::Net(ref e)) if e.contains("connection"));
@@ -1172,6 +1225,55 @@ impl Worker {
             }
         }
         Ok(())
+    }
+
+    /// Look for words in one folder. The rest go to the back of the queue,
+    /// so a message opened meanwhile doesn't wait for all of them.
+    async fn search(
+        &mut self,
+        s: &mut Session,
+        id: u64,
+        words: Vec<String>,
+        bins: bool,
+        left: Option<Vec<String>>,
+    ) -> Result<(), Fail> {
+        let mut left = left.unwrap_or_else(|| {
+            let look = |p: &&String| bins || !matches!(self.plan.role_of(p), "trash" | "spam");
+            self.plan.sync.iter().filter(look).cloned().collect()
+        });
+        let (mut keys, mut error, mut lost) = (Vec::new(), None, None);
+        if !left.is_empty() {
+            let path = left.remove(0);
+            match self.search_folder(s, &path, &words).await {
+                Ok(found) => keys = found,
+                Err(Fail::Stop) => return Err(Fail::Stop),
+                Err(Fail::No(e)) => error = Some(e),
+                Err(Fail::Net(e) | Fail::Refused(e)) => (error, lost) = (Some(e.clone()), Some(e)),
+            }
+        }
+        let done = left.is_empty() || lost.is_some();
+        self.emit(Event::Found { account: self.index, id, keys, done, error });
+        if !done {
+            self.pending.push_back(Op::Search { id, words, bins, left: Some(left) });
+        }
+        lost.map_or(Ok(()), |e| Err(Fail::Net(e)))
+    }
+
+    /// The messages kept from a folder that have all these words.
+    async fn search_folder(&mut self, s: &mut Session, path: &str, words: &[String]) -> Result<Vec<i64>, Fail> {
+        let now = self.select(s, path).await?.uid_validity;
+        let known = self.cache.folder(&self.me(), path)?.map_or(0, |f| f.uidvalidity);
+        // Numbered afresh: what's kept has other numbers until the next sync.
+        if known != 0 && now.is_some_and(|n| i64::from(n) != i64::from(known)) {
+            return Ok(Vec::new());
+        }
+        let q = search_for(words, self.caps.gmail);
+        // Some servers read every message to answer.
+        let found = tokio::time::timeout(Duration::from_secs(120), search_uids(s, &q))
+            .await
+            .map_err(|_| Fail::Net("the server took too long to search".into()))??;
+        let kept = self.cache.uids(&self.me(), path)?;
+        Ok(kept.into_iter().filter(|(uid, _)| found.contains(uid)).map(|(_, key)| key).collect())
     }
 
     /// What to do next, out of everything asked for by now: a message (or
@@ -1418,11 +1520,11 @@ impl Worker {
         let mut fresh = Vec::new();
         if mb.exists > 0 && (uidnext == 0 || uidnext > known.uidnext || have.len() < mb.exists as usize) {
             let from = if had_state { known.uidnext.max(1) } else { 1 };
-            let found = s.uid_search(format!("UID {from}:*")).await?;
+            let found = search_uids(s, &format!("UID {from}:*")).await?;
             let mut new: Vec<u32> = found.into_iter().filter(|u| *u >= from && !have.contains(u)).collect();
             if had_state && have.len() + new.len() < mb.exists as usize {
                 // Something older is missing (an interrupted first sync).
-                let all = s.uid_search("ALL").await?;
+                let all = search_uids(s, "ALL").await?;
                 new = all.into_iter().filter(|u| !have.contains(u)).collect();
             }
             new.sort_unstable_by(|a, b| b.cmp(a));
@@ -1506,7 +1608,7 @@ impl Worker {
         // Messages removed elsewhere.
         if have.len() != mb.exists as usize {
             let on_server: HashSet<u32> =
-                if mb.exists == 0 { HashSet::new() } else { s.uid_search("ALL").await?.into_iter().collect() };
+                if mb.exists == 0 { HashSet::new() } else { search_uids(s, "ALL").await?.into_iter().collect() };
             let gone: Vec<i64> = self
                 .cache
                 .uids(&me, path)?
@@ -1886,7 +1988,7 @@ impl Worker {
             (_, false) => format!("HEADER Message-ID {}", quote(&row.message_id)),
             _ => return Ok(None),
         };
-        Ok(s.uid_search(q).await?.into_iter().max())
+        Ok(search_uids(s, &q).await?.into_iter().max())
     }
 
     /// Fetch messages' flags and labels and record them: (UID, id) each.
@@ -2172,7 +2274,7 @@ impl Worker {
         if !self.caps.gmail && !self.account.provider.files_sent() {
             self.select(s, &sent).await?;
             let there = !message_id.is_empty()
-                && !s.uid_search(format!("HEADER Message-ID {}", quote(message_id))).await?.is_empty();
+                && !search_uids(s, &format!("HEADER Message-ID {}", quote(message_id))).await?.is_empty();
             if !there {
                 s.append(&sent, Some("(\\Seen)"), None, raw).await?;
             }
@@ -2187,7 +2289,7 @@ impl Worker {
     async fn drop_drafts(&mut self, s: &mut Session, message_id: &str) -> Result<(), Fail> {
         let Some(drafts) = self.plan.path("drafts").cloned() else { return Ok(()) };
         self.ensure(s, &drafts).await?;
-        let uids = s.uid_search(format!("HEADER Message-ID {}", quote(message_id))).await?;
+        let uids = search_uids(s, &format!("HEADER Message-ID {}", quote(message_id))).await?;
         for uid in uids {
             let row = MessageRow {
                 account: self.me(),
@@ -2641,6 +2743,73 @@ mod tests {
             .collect();
         let to = vec![Addr::new("The list", "list@example.org"), Addr::new("", "ann@example.org")];
         assert_eq!(told, vec![vec![(keys[0], to)]]);
+    }
+
+    #[test]
+    fn searching_goes_folder_by_folder() {
+        let found = |events: &Receiver<Event>| -> Vec<(Vec<i64>, bool, Option<String>)> {
+            let of = |e| if let Event::Found { keys, done, error, .. } = e { Some((keys, done, error)) } else { None };
+            events.try_iter().filter_map(of).collect()
+        };
+        let search = |words: &[&str], bins| Op::Search {
+            id: 1,
+            words: words.iter().map(|w| w.to_string()).collect(),
+            bins,
+            left: None,
+        };
+        let (mut w, ops, events, keys) = gmail_worker(3);
+        ops.send(search(&["kiln", "in the \\ shed"], false)).unwrap();
+        // UID 9 hasn't been synced yet.
+        let (got, end) = against(&mut w, |c| {
+            Say::Ok(if c.starts_with("UID SEARCH") { "* SEARCH 3 9 1\r\n".into() } else { String::new() })
+        });
+        end.unwrap();
+        assert_eq!(got, ["SELECT \"All\"", r#"UID SEARCH X-GM-RAW "\"kiln\" \"in the \\ shed\"""#]);
+        assert_eq!(found(&events), [(vec![keys[0], keys[2]], true, None)]);
+        // Trash and Spam when asked, and one refusal doesn't stop the rest.
+        let (mut w, ops, events, _) = gmail_worker(1);
+        ops.send(search(&["kiln"], true)).unwrap();
+        let mut refused = false;
+        let (got, end) = against(&mut w, move |c| {
+            if c.starts_with("UID SEARCH") && !std::mem::replace(&mut refused, true) {
+                return Say::No;
+            }
+            Say::Ok(String::new())
+        });
+        end.unwrap();
+        assert_eq!(got.iter().filter(|c| c.starts_with("SELECT")).count(), 3, "{got:?}");
+        let said = found(&events);
+        assert_eq!(said.iter().map(|f| f.1).collect::<Vec<_>>(), [false, false, true]);
+        assert!(said[0].2.is_some() && said[1].2.is_none() && said[2].2.is_none());
+        // A connection that goes ends it, and it isn't tried again.
+        let (mut w, ops, events, _) = gmail_worker(1);
+        ops.send(search(&["kiln"], true)).unwrap();
+        let (_, end) = against(&mut w, |c| if c.starts_with("UID SEARCH") { Say::Bye } else { Say::Ok(String::new()) });
+        assert!(end.is_err() && w.pending.is_empty());
+        assert!(matches!(found(&events)[..], [(_, true, Some(_))]));
+        let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        assert_eq!(search_for(&words(&["olá", "a\r\nb"]), false), "CHARSET UTF-8 TEXT \"olá\" TEXT \"a  b\"");
+    }
+
+    #[test]
+    fn a_refused_search_isnt_an_empty_folder() {
+        let (mut w, ops, events, keys) = gmail_worker(2);
+        ops.send(Op::Refresh).unwrap();
+        // Everything's as it was, but the server won't list it just now.
+        let (got, end) = against(&mut w, |c| match c {
+            c if c.starts_with("LIST") => Say::Ok(
+                "* LIST (\\All) \"/\" \"All\"\r\n* LIST (\\Trash) \"/\" \"Bin\"\r\n\
+                 * LIST (\\Junk) \"/\" \"Spam\"\r\n* LIST () \"/\" \"INBOX\"\r\n"
+                    .into(),
+            ),
+            c if c.starts_with("SELECT") => Say::Ok("* 2 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n".into()),
+            c if c.starts_with("UID SEARCH") => Say::No,
+            _ => Say::Ok(String::new()),
+        });
+        assert!(got.iter().any(|c| c.starts_with("UID SEARCH")), "{got:?}");
+        assert!(matches!(end, Err(Fail::No(_))), "it's said, and tried again later");
+        assert!(keys.iter().all(|&k| w.cache.message(k).unwrap().is_some()), "the mail stays");
+        assert!(!events.try_iter().any(|e| matches!(e, Event::Removed { .. })));
     }
 
     #[test]

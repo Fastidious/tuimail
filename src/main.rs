@@ -42,6 +42,7 @@ mod screen;
 mod seal;
 mod search;
 mod sending;
+mod serversearch;
 mod smtp;
 mod spell;
 mod sync;

@@ -89,6 +89,16 @@ impl Query {
         self.terms.iter().filter_map(|t| if let Term::Text(w) = t { Some(w.clone()) } else { None }).collect()
     }
 
+    /// Whether it names a folder: only then are Trash and Spam looked in.
+    pub fn says_where(&self) -> bool {
+        self.terms.iter().any(|t| matches!(t, Term::In(_)))
+    }
+
+    /// Whether mail in the account of this name can match.
+    pub fn in_account(&self, name: &str) -> bool {
+        self.terms.iter().all(|t| if let Term::Account(w) = t { has(name, w) } else { true })
+    }
+
     pub fn matches(&self, st: &Store, m: &Message) -> bool {
         self.matches_with(st, m, None)
     }
@@ -99,8 +109,7 @@ impl Query {
         if m.deleted || self.terms.is_empty() {
             return false;
         }
-        let scoped = self.terms.iter().any(|t| matches!(t, Term::In(_)));
-        if !scoped && matches!(m.folder, Role::Trash | Role::Spam) {
+        if !self.says_where() && matches!(m.folder, Role::Trash | Role::Spam) {
             return false;
         }
         let indexed = fts.is_some_and(|f| m.key != 0 && f.contains(&m.key));

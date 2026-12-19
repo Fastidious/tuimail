@@ -54,6 +54,8 @@ pub struct Live {
     pub gone: HashSet<i64>,
     /// Last full-text search: the words and what matched.
     pub fts: Option<(Vec<String>, HashSet<i64>)>,
+    /// The last search put to the servers too.
+    pub asked: Option<crate::serversearch::Asked>,
     /// Each account's folders, as the server listed them.
     pub folders: Vec<Vec<Folder>>,
     /// Problems already told about, so a flapping connection doesn't nag.
@@ -199,6 +201,7 @@ impl Live {
             delayed: Vec::new(),
             gone: HashSet::new(),
             fts: None,
+            asked: None,
             folders: Vec::new(),
             told: HashSet::new(),
             synced: Vec::new(),
@@ -276,6 +279,7 @@ impl Live {
             delayed: Vec::new(),
             gone: HashSet::new(),
             fts: None,
+            asked: None,
             folders: Vec::new(),
             told: HashSet::new(),
             synced: Vec::new(),
@@ -397,11 +401,15 @@ impl Live {
         account < self.accounts.len()
     }
 
-    /// Full-text matches for these words, from the cache.
+    /// Full-text matches for these words, from the cache, and from the
+    /// servers if they've been asked.
     pub fn search(&mut self, words: &[String]) -> &HashSet<i64> {
         let fresh = self.fts.as_ref().is_none_or(|(w, _)| w != words);
         if fresh {
-            let hits = self.cache.search(words);
+            let mut hits = self.cache.search(words);
+            if let Some(a) = self.asked.as_ref().filter(|a| a.words == words) {
+                hits.extend(&a.hits);
+            }
             self.fts = Some((words.to_vec(), hits));
         }
         &self.fts.as_ref().expect("just set").1
@@ -670,6 +678,7 @@ impl App {
                     }
                 }
                 Event::Headers { key, result } => self.on_headers(key, result),
+                Event::Found { account, id, keys, done, error } => self.on_found(account, id, keys, done, error),
                 Event::Attachment { key, section, result, purpose } => match purpose {
                     Purpose::Keep => self.on_kept(key, &section, result),
                     Purpose::Show => self.on_picture(key, &section, result),
@@ -1337,6 +1346,72 @@ pub(crate) mod tests {
         assert!(got.try_recv().is_err(), "nothing to ask the server");
         let shown = render_text(&mut app, 100, 30);
         assert!(shown.contains("In-Reply-To: <m1@example.org>") && shown.contains("User-Agent: tuimail"), "{shown}");
+    }
+
+    #[test]
+    fn the_server_finds_what_isnt_here() {
+        use crate::app::Cmd;
+        use crate::keys::Action;
+        use crate::ui::tests::render_text;
+        let (mut app, tx) = live_app();
+        let (ops, mut got) = tokio::sync::mpsc::unbounded_channel();
+        app.live.as_mut().unwrap().handles[0] = Some(sync::Handle { ops, mail: None, thread: None });
+        let rows = vec![
+            row(1, 10, "inbox", "INBOX", "About the kiln"),
+            row(2, 11, "inbox", "INBOX", "Old one"),
+            row(3, 12, "trash", "Trash", "Thrown away"),
+            row(4, 13, "inbox", "INBOX", "Something else"),
+        ];
+        tx.send(Event::Rows { account: 0, rows }).unwrap();
+        app.pump();
+        assert!(!app.offered(Action::SearchServer), "not without a search");
+        app.execute(Cmd::Search("from:ann".into()));
+        assert!(!app.offered(Action::SearchServer), "who it's from is known here");
+        app.execute(Cmd::Search("kiln".into()));
+        assert_eq!(app.msg_ids().len(), 1);
+        while got.try_recv().is_ok() {}
+        assert!(app.offered(Action::SearchServer));
+        app.run(Action::SearchServer);
+        let Ok(Op::Search { id, words, bins: false, left: None }) = got.try_recv() else { panic!("it asks") };
+        assert_eq!(words, ["kiln"]);
+        assert!(render_text(&mut app, 120, 30).contains("asking the server…"));
+        assert!(!app.offered(Action::SearchServer), "once");
+        // Folder by folder; what's in the Trash stays out of it.
+        let found = |id, keys, done| Event::Found { account: 0, id, keys, done, error: None };
+        tx.send(found(id, vec![2], false)).unwrap();
+        app.pump();
+        assert!(app.msg_ids().len() == 2 && app.asking_server());
+        tx.send(found(id, vec![1, 3], true)).unwrap();
+        app.pump();
+        assert!(app.msg_ids().len() == 2 && !app.asking_server());
+        assert!(render_text(&mut app, 120, 30).contains("The server found 1 more message"));
+        // What's done to one found that way is done, in threads as well.
+        app.view = crate::app::View::Threaded;
+        app.rebuild();
+        app.select_id(app.live.as_ref().unwrap().index[&2]);
+        assert_eq!(app.targets(), [app.live.as_ref().unwrap().index[&2]]);
+        app.view = crate::app::View::Flat;
+        // Mail coming in doesn't lose them; another search isn't theirs.
+        tx.send(Event::Rows { account: 0, rows: vec![row(5, 14, "inbox", "INBOX", "New")] }).unwrap();
+        app.pump();
+        assert_eq!(app.msg_ids().len(), 2);
+        app.execute(Cmd::Search("else".into()));
+        tx.send(found(id, vec![2], true)).unwrap();
+        app.pump();
+        assert_eq!(app.msg_ids().len(), 1);
+        // A server that can't is said, and can be asked again.
+        app.run(Action::SearchServer);
+        let error = Some("not supported".into());
+        tx.send(Event::Found { account: 0, id: id + 1, keys: vec![], done: true, error }).unwrap();
+        app.pump();
+        assert!(render_text(&mut app, 120, 30).contains("couldn't search all its mail: not supported"));
+        assert!(app.offered(Action::SearchServer));
+        // Nor is one that's away left waiting for.
+        tx.send(Event::State { account: 0, state: State::Offline("no route".into()) }).unwrap();
+        app.pump();
+        while got.try_recv().is_ok() {}
+        app.run(Action::SearchServer);
+        assert!(got.try_recv().is_err() && !app.asking_server());
     }
 
     #[test]

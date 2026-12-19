@@ -7,6 +7,7 @@ use super::{account_color, bold, fg, fmt, italic, paint, paint_sel, pill_style};
 use crate::app::{App, Focus, MsgRow, Row, View};
 use crate::data::{Message, Role};
 use crate::glyphs::Glyphs;
+use crate::keys::Action;
 use crate::theme::Palette;
 
 pub struct ListOut {
@@ -41,9 +42,10 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
         x = paint::put(buf, area, x, ty, g.search, fg(p.accent));
         x = paint::put(buf, area, x + 1, ty, "Search", bold(p.accent));
         x = paint::put(buf, area, x + 1, ty, "·", fg(p.faint));
+        let asking = if app.asking_server() { " · asking the server…" } else { "" };
         let found = match n_msgs {
-            1 => "1 message · Esc back".to_string(),
-            n => format!("{n} messages · Esc back"),
+            1 => format!("1 message{asking} · Esc back"),
+            n => format!("{n} messages{asking} · Esc back"),
         };
         let fx = paint::put_right(buf, area, right, ty, &found, fg(p.faint));
         x = paint::put_fit(buf, area, x + 1, ty, q, fx.saturating_sub(x + 3), italic(p.strong));
@@ -132,6 +134,19 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
         let w = fmt::width(&msg) as u16;
         let cx = area.x + area.width.saturating_sub(w) / 2;
         paint::put(buf, area, cx, rows_top + avail / 3, &msg, italic(p.faint));
+        if app.filter.is_empty() && app.can_ask_server() {
+            let more = format!("{} › Search the server too looks in older mail", app.keymap.hint(Action::Palette));
+            let cx = area.x + area.width.saturating_sub(fmt::width(&more) as u16) / 2;
+            paint::put_fit(
+                buf,
+                area,
+                cx,
+                rows_top + avail / 3 + 1,
+                &more,
+                area.right().saturating_sub(cx),
+                fg(p.faint),
+            );
+        }
     }
 
     ListOut { page: avail.max(1) as usize, hits, offset: off }

@@ -175,6 +175,7 @@ const SECTIONS: &[(&str, &[Action])] = &[
             Action::LoadPictures,
             Action::FullHeader,
             Action::AllHeaders,
+            Action::SearchServer,
         ],
     ),
     ("View", &[Action::ToggleThreads, Action::ToggleSidebar, Action::NextTheme, Action::NextIcons, Action::NextDepth]),
@@ -624,7 +625,12 @@ impl App {
 
     pub fn in_view(&self, m: &Message) -> bool {
         match &self.search {
-            Some(q) => search::parse(q).matches(&self.store, m),
+            Some(q) => {
+                let q = search::parse(q);
+                // What was found by its text counts too.
+                let fts = self.live.as_ref().and_then(|l| l.fts.as_ref()).filter(|(w, _)| *w == q.words());
+                q.matches_with(&self.store, m, fts.map(|(_, hits)| hits))
+            }
             None => self.store.in_folder(&self.store.folders[self.folder], m),
         }
     }
@@ -1137,6 +1143,7 @@ impl App {
             Action::NotSpam => self.spam(false),
             Action::Unsubscribe => self.ask_unsubscribe(),
             Action::StopWaiting => self.stop_waiting(),
+            Action::SearchServer => self.ask_server(),
             Action::AccountSettings => self.open_account_settings(),
             Action::PgpKeys => self.open_keys(),
             Action::OpenText => self.open_text(),
@@ -1290,6 +1297,7 @@ impl App {
             Action::NotSpam => in_spam,
             Action::Unsubscribe => here.is_some_and(|m| m.unsubscribe().is_some()),
             Action::StopWaiting => self.can_stop_waiting(),
+            Action::SearchServer => self.can_ask_server(),
             // The demo's made-up accounts can't be taken out.
             Action::RemoveAccount => self.live.is_some(),
             Action::OpenText => here.is_some_and(|m| !m.body.is_empty()),
@@ -1812,6 +1820,9 @@ impl App {
 
     fn open_search(&mut self, q: String) {
         self.search = Some(q);
+        if let Some(l) = self.live.as_mut() {
+            l.forget_asked();
+        }
         self.filter.clear();
         self.sel = None;
         self.list_offset = 0;

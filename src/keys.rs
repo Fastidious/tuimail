@@ -31,6 +31,7 @@ pub enum Action {
     ToggleHtml,
     FullHeader,
     AllHeaders,
+    SearchServer,
     PlainText,
     HtmlDefault,
     LoadPictures,
@@ -76,7 +77,7 @@ pub enum Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 54] = [
+    pub const ALL: [Action; 55] = [
         Action::Quit,
         Action::Help,
         Action::About,
@@ -101,6 +102,7 @@ impl Action {
         Action::ToggleHtml,
         Action::FullHeader,
         Action::AllHeaders,
+        Action::SearchServer,
         Action::PlainText,
         Action::HtmlDefault,
         Action::LoadPictures,
@@ -160,6 +162,7 @@ impl Action {
             Action::ToggleHtml => "toggle_html",
             Action::FullHeader => "full_header",
             Action::AllHeaders => "all_headers",
+            Action::SearchServer => "search_server",
             Action::PlainText => "plain_text",
             Action::HtmlDefault => "html_default",
             Action::LoadPictures => "load_pictures",
@@ -220,6 +223,7 @@ impl Action {
             Action::ToggleHtml => "Show mail as text or HTML",
             Action::FullHeader => "Full header or short",
             Action::AllHeaders => "All headers, as sent…",
+            Action::SearchServer => "Search the server too",
             Action::PlainText => "Plain text only, or with HTML",
             Action::HtmlDefault => "New mail: plain text only, or with HTML",
             Action::LoadPictures => "Load pictures from the web",

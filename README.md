@@ -461,6 +461,11 @@ Type in the palette and choose "Search all mail". Operators: `from:`, `to:`,
 unless you ask for them with `in:`. Words match the start of words anywhere in
 a message, its text included, from the local index.
 
+The text of mail older than a year isn't kept here, so a search can't see it.
+**Ctrl+K › Search the server too** has the server look for the same words and
+adds what it finds to the list; only which messages they are comes back, and
+nothing is fetched until you open one. It never happens by itself.
+
 ### Mouse
 
 Click to select, double-click to open, scroll what's under the pointer.
