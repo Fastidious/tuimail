@@ -605,10 +605,12 @@ fn full_header(
         if back.is_empty() { "full header".to_string() } else { format!("{back} for the short header") },
         italic(p.faint),
     );
+    let all = app.keymap.hint(crate::keys::Action::AllHeaders);
+    let all = (!all.is_empty()).then(|| Fact::text(format!("{all} for all headers"), italic(p.faint)));
     // As many to a line as fit, the rest on the next.
     let (mut line, mut targets, mut col) = (Vec::new(), Vec::new(), 0usize);
     let mut first = true;
-    for f in [draft, html, pictures, list, Some(back)].into_iter().flatten() {
+    for f in [draft, html, pictures, list, Some(back), all].into_iter().flatten() {
         let w = f.width();
         if col > 0 && col + 5 + w > cw as usize {
             if first {

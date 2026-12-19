@@ -648,6 +648,7 @@ impl App {
                         self.warn(format!("Couldn't fetch this message: {error}"));
                     }
                 }
+                Event::Headers { key, result } => self.on_headers(key, result),
                 Event::Attachment { key, section, result, purpose } => match purpose {
                     Purpose::Keep => self.on_kept(key, &section, result),
                     Purpose::Show => self.on_picture(key, &section, result),
@@ -1261,6 +1262,55 @@ pub(crate) mod tests {
         tx.send(Event::Removed { keys: vec![2] }).unwrap();
         app.pump();
         assert!(app.store.messages[second].deleted);
+    }
+
+    #[test]
+    fn all_headers_are_fetched_and_shown() {
+        use crate::app::Overlay;
+        use crate::keys::Action;
+        use crate::ui::tests::render_text;
+        let (mut app, tx) = live_app();
+        let (ops, mut got) = tokio::sync::mpsc::unbounded_channel();
+        app.live.as_mut().unwrap().handles[0] = Some(sync::Handle { ops, mail: None, thread: None });
+        let rows = vec![row(1, 10, "inbox", "INBOX", "Kiln"), row(2, 11, "inbox", "INBOX", "Other")];
+        tx.send(Event::Rows { account: 0, rows }).unwrap();
+        app.pump();
+        app.select_id(app.live.as_ref().unwrap().index[&1]);
+        app.run(Action::AllHeaders);
+        let asked = std::iter::from_fn(|| got.try_recv().ok()).filter(|o| matches!(o, Op::Headers(1))).count();
+        assert_eq!(asked, 1);
+        assert!(render_text(&mut app, 100, 30).contains("Fetching the headers…"));
+        // Offline: it says so, and they still come once it's back.
+        tx.send(Event::State { account: 0, state: State::Offline("no route".into()) }).unwrap();
+        app.pump();
+        assert!(render_text(&mut app, 100, 30).contains("is offline. The headers are on the server"));
+        // Another message's, late, aren't shown for this one.
+        tx.send(Event::Headers { key: 2, result: Ok("Subject: Other\r\n\r\n".into()) }).unwrap();
+        tx.send(Event::Headers { key: 1, result: Ok("X-Kiln: 1280 degrees\r\n\r\n".into()) }).unwrap();
+        app.pump();
+        let shown = render_text(&mut app, 100, 30);
+        assert!(shown.contains("Headers · Kiln") && shown.contains("X-Kiln: 1280 degrees"), "{shown}");
+        assert!(!shown.contains("Fetching") && !shown.contains("Subject: Other"), "{shown}");
+        tx.send(Event::Headers { key: 1, result: Err("not this one".into()) }).unwrap();
+        app.pump();
+        assert!(render_text(&mut app, 100, 30).contains("Couldn't fetch the headers: not this one"));
+        // Closed before they come: nothing opens by itself.
+        app.overlay = None;
+        tx.send(Event::Headers { key: 1, result: Ok("A: b\r\n\r\n".into()) }).unwrap();
+        app.pump();
+        assert!(!matches!(app.overlay, Some(Overlay::Headers(_))));
+        // Mail waiting in the Outbox has its own here, as it will go.
+        let id = app.live.as_ref().unwrap().index[&1];
+        app.store.messages[id].body_state = BodyState::Ready;
+        app.run(Action::Reply);
+        app.compose.as_mut().unwrap().body = crate::editor::TextArea::new("Thursday it is.");
+        app.run(Action::Send);
+        app.sel = Some(app.live.as_ref().unwrap().queue[0].msg);
+        while got.try_recv().is_ok() {}
+        app.run(Action::AllHeaders);
+        assert!(got.try_recv().is_err(), "nothing to ask the server");
+        let shown = render_text(&mut app, 100, 30);
+        assert!(shown.contains("In-Reply-To: <m1@example.org>") && shown.contains("User-Agent: tuimail"), "{shown}");
     }
 
     #[test]

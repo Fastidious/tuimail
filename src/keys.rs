@@ -29,6 +29,7 @@ pub enum Action {
     OpenHtml,
     ToggleHtml,
     FullHeader,
+    AllHeaders,
     PlainText,
     HtmlDefault,
     LoadPictures,
@@ -70,7 +71,7 @@ pub enum Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 50] = [
+    pub const ALL: [Action; 51] = [
         Action::Quit,
         Action::Help,
         Action::Palette,
@@ -93,6 +94,7 @@ impl Action {
         Action::OpenHtml,
         Action::ToggleHtml,
         Action::FullHeader,
+        Action::AllHeaders,
         Action::PlainText,
         Action::HtmlDefault,
         Action::LoadPictures,
@@ -148,6 +150,7 @@ impl Action {
             Action::OpenHtml => "open_html",
             Action::ToggleHtml => "toggle_html",
             Action::FullHeader => "full_header",
+            Action::AllHeaders => "all_headers",
             Action::PlainText => "plain_text",
             Action::HtmlDefault => "html_default",
             Action::LoadPictures => "load_pictures",
@@ -204,6 +207,7 @@ impl Action {
             Action::OpenHtml => "Open HTML in browser",
             Action::ToggleHtml => "Show mail as text or HTML",
             Action::FullHeader => "Full header or short",
+            Action::AllHeaders => "All headers, as sent…",
             Action::PlainText => "Plain text only, or with HTML",
             Action::HtmlDefault => "New mail: plain text only, or with HTML",
             Action::LoadPictures => "Load pictures from the web",
@@ -404,6 +408,7 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+w", Action::OpenHtml),
     ("ctrl+v", Action::ToggleHtml),
     ("ctrl+b", Action::FullHeader),
+    ("ctrl+h", Action::AllHeaders),
     ("ctrl+t", Action::PlainText),
     // Some terminals keep Ctrl+Enter for themselves; Ctrl+Y and Ctrl+J reach
     // every app. The first is the one the hints show.

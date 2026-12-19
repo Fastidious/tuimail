@@ -156,6 +156,11 @@ fn parse_all(raw: &[u8]) {
     let kept = crate::data::Unsubscribe::keep(&text, Some("List-Unsubscribe=One-Click"));
     let _ = crate::data::Unsubscribe::read(&kept);
     let _ = crate::sync::list_of(raw);
+    for width in [1, 34, 94] {
+        for l in crate::headers::lay_out(&text, width) {
+            assert!(l.text.is_char_boundary(l.name));
+        }
+    }
 }
 
 fn structure(raw: &[u8]) {
@@ -181,17 +186,28 @@ fn draw(app: &mut crate::app::App, raw: &[u8], html: bool, w: u16, h: u16) {
     m.html_body = html.then(|| text.clone());
     m.html = html;
 
+    app.overlay = None;
     app.unfolded.clear();
     app.html_docs.borrow_mut().clear();
     let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
-    t.draw(|f| crate::ui::draw(f, app)).unwrap();
-    for cell in t.backend().buffer().content() {
-        assert!(
-            !cell.symbol().contains(char::is_control),
-            "a control character reached the screen: {:?}",
-            cell.symbol()
-        );
+    // The message, and then its headers over it.
+    for headers in [false, true] {
+        if headers {
+            app.open_headers();
+            if let Some(crate::app::Overlay::Headers(h)) = app.overlay.as_mut() {
+                h.got = Some(Ok(text.clone()));
+            }
+        }
+        t.draw(|f| crate::ui::draw(f, app)).unwrap();
+        for cell in t.backend().buffer().content() {
+            assert!(
+                !cell.symbol().contains(char::is_control),
+                "a control character reached the screen: {:?}",
+                cell.symbol()
+            );
+        }
     }
+    app.overlay = None;
 }
 
 fn rounds(normal: usize) -> usize {

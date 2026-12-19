@@ -20,6 +20,7 @@ mod flowed;
 mod fuzz;
 mod fuzzy;
 mod glyphs;
+mod headers;
 mod html;
 mod http;
 mod invite;

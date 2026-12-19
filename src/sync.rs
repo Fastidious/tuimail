@@ -38,6 +38,8 @@ pub enum Op {
     Wake,
     /// Fetch a message's body because someone is reading it.
     Body(i64),
+    /// Fetch every header of a message, to show them.
+    Headers(i64),
     /// Fetch an attachment into `dest`.
     Attachment {
         key: i64,
@@ -184,6 +186,11 @@ pub enum Event {
     BodyFailed {
         key: i64,
         error: String,
+    },
+    /// A message's whole header block, as it was sent.
+    Headers {
+        key: i64,
+        result: Result<String, String>,
     },
     Attachment {
         key: i64,
@@ -1104,6 +1111,15 @@ impl Worker {
                         return Err(Fail::Net(e));
                     }
                 },
+                Op::Headers(key) => match self.fetch_headers(s, key).await {
+                    Ok(head) => self.emit(Event::Headers { key, result: Ok(head) }),
+                    Err(Fail::Stop) => return Err(Fail::Stop),
+                    Err(Fail::No(e)) => self.emit(Event::Headers { key, result: Err(e) }),
+                    Err(Fail::Net(e) | Fail::Refused(e)) => {
+                        self.emit(Event::Headers { key, result: Err(e.clone()) });
+                        return Err(Fail::Net(e));
+                    }
+                },
                 Op::Attachment { key, section, dest, purpose } => {
                     let result = self.fetch_attachment(s, key, &section, &dest).await;
                     let lost = matches!(result, Err(Fail::Net(ref e)) if e.contains("connection"));
@@ -1148,14 +1164,14 @@ impl Worker {
         Ok(())
     }
 
-    /// What to do next, out of everything asked for by now: a message
-    /// someone is waiting to read, the one they opened last first, and then
-    /// the rest in order.
+    /// What to do next, out of everything asked for by now: a message (or
+    /// its headers) someone is waiting to read, the one they opened last
+    /// first, and then the rest in order.
     fn next_op(&mut self) -> Option<Op> {
         while let Ok(op) = self.ops.try_recv() {
             self.pending.push_back(op);
         }
-        match self.pending.iter().rposition(|o| matches!(o, Op::Body(_))) {
+        match self.pending.iter().rposition(|o| matches!(o, Op::Body(_) | Op::Headers(_))) {
             Some(i) => self.pending.remove(i),
             None => self.pending.pop_front(),
         }
@@ -1663,6 +1679,21 @@ impl Worker {
             None => self.emit(Event::BodyFailed { key, error: "the server didn't send it".into() }),
         }
         Ok(())
+    }
+
+    /// Every header of a message, as it was sent. Not kept: they're big,
+    /// and seldom looked at.
+    async fn fetch_headers(&mut self, s: &mut Session, key: i64) -> Result<String, Fail> {
+        let row = self.cache.message(key)?.ok_or(Fail::No("the message is gone".into()))?;
+        self.ensure(s, &row.mailbox).await?;
+        let fetched: Vec<Fetch> =
+            s.uid_fetch(row.uid.to_string(), "(UID BODY.PEEK[HEADER])").await?.try_collect().await?;
+        let Some(raw) = fetched.iter().find_map(|f| f.header()) else {
+            // A connection that closes reads as an empty answer: ask which.
+            s.noop().await?;
+            return Err(Fail::No("the server didn't send them".into()));
+        };
+        Ok(String::from_utf8_lossy(raw).into_owned())
     }
 
     /// Fetch one batch of the last year's bodies. False when done.
@@ -2435,6 +2466,48 @@ mod tests {
         assert!(told.iter().all(|(_, e)| e.is_none()));
         assert!(keys.iter().all(|k| w.cache.message(*k).unwrap().unwrap().has_flag("\\Seen")));
         assert!(w.cache.unsent("me@gmail.com").unwrap().is_empty());
+    }
+
+    #[test]
+    fn all_headers_come_ahead_of_changes_and_leave_the_mail_unread() {
+        let (mut w, ops, events, keys) = gmail_worker(2);
+        ask(&w, &ops, &keys, Change { flagged: Some(true), ..Default::default() });
+        ops.send(Op::Headers(keys[0])).unwrap();
+        ops.send(Op::Headers(keys[1])).unwrap();
+        ops.send(Op::Headers(999)).unwrap();
+        let head = "Received: from a\r\n\tby b\r\nSubject: Caf\u{e9}\r\n\r\n";
+        let (got, end) = against(&mut w, move |command| match command {
+            c if c.starts_with("UID FETCH 1 ") => {
+                Say::Ok(format!("* 1 FETCH (UID 1 BODY[HEADER] {{{}}}\r\n{head})\r\n", head.len()))
+            }
+            c if c.starts_with("UID FETCH") => Say::No,
+            _ => Say::Ok(String::new()),
+        });
+        end.unwrap();
+        // PEEK: looking at the headers doesn't mark the message read.
+        let want = [
+            "SELECT \"All\"",
+            "UID FETCH 2 (UID BODY.PEEK[HEADER])",
+            // It sent nothing: is the connection still there?
+            "NOOP",
+            "UID FETCH 1 (UID BODY.PEEK[HEADER])",
+            "UID STORE 1:2 +FLAGS.SILENT (\\Flagged)",
+        ];
+        assert_eq!(got, want);
+        let told: Vec<(i64, Result<String, String>)> = events
+            .try_iter()
+            .filter_map(|e| if let Event::Headers { key, result } = e { Some((key, result)) } else { None })
+            .collect();
+        assert_eq!(told.len(), 3);
+        assert!(told[0].0 == 999 && told[0].1.is_err(), "{told:?}");
+        assert!(told[1].0 == keys[1] && told[1].1.is_err(), "refused, and said so: {told:?}");
+        assert_eq!(told[2], (keys[0], Ok(head.to_string())));
+
+        // A connection lost over it is told too, and made again.
+        ops.send(Op::Headers(keys[0])).unwrap();
+        let bye = |c: &str| if c.starts_with("UID FETCH") { Say::Bye } else { Say::Ok(String::new()) };
+        assert!(matches!(against(&mut w, bye).1, Err(Fail::Net(_))));
+        assert!(events.try_iter().any(|e| matches!(e, Event::Headers { result: Err(_), .. })));
     }
 
     #[test]

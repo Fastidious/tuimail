@@ -4,6 +4,7 @@
 mod chrome;
 mod compose;
 pub mod fmt;
+mod headers;
 mod list;
 mod overlay;
 mod paint;
@@ -648,7 +649,9 @@ pub(crate) mod tests {
                     render_text(&mut a, w, h);
                 }
             }
-            for action in [Action::Help, Action::Palette, Action::New, Action::Reply, Action::Labels] {
+            for action in
+                [Action::Help, Action::Palette, Action::New, Action::Reply, Action::Labels, Action::AllHeaders]
+            {
                 for &(w, h) in &sizes {
                     a.overlay = None;
                     a.compose = None;

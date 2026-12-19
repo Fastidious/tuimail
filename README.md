@@ -175,6 +175,13 @@ the rest: PGP, attachments, mailing list, pictures, HTML. What doesn't fit
 becomes **+N more**; click it, or press **Ctrl+B**, for the full header with
 every recipient, label and attachment (Ctrl+B again goes back).
 
+**Ctrl+H** opens every header the message was sent with (Received,
+Authentication-Results, DKIM-Signature and the rest), in order and as they
+came, in a window that scrolls with **↑ ↓**, **PgUp PgDn**, **Space** or the
+wheel; **Esc** closes it. tuimail keeps only the headers it needs, so these
+are fetched from the server when you ask, which doesn't mark the message
+read.
+
 Plain text is shown when a message has it, and text sent as `format=flowed`
 (Thunderbird does) is joined up so it wraps to the pane instead of breaking
 at 72 columns. HTML-only mail is laid out for the terminal: headings, lists, quotes, tables and links. Layout tables are
@@ -314,7 +321,7 @@ bindings.
 - **Ctrl+N** new · **Ctrl+R** reply · **Ctrl+Shift+R** / **Alt+R** reply all · **Ctrl+F** forward
 - **Ctrl+E** archive · **Ctrl+D** delete · **Ctrl+G** move · **Ctrl+L** labels · **Ctrl+S** star · **Ctrl+U** read or unread
 - **Ctrl+Z** undoes the last action, including a send
-- **Ctrl+V** text or HTML · **Ctrl+W** HTML in the browser · **Ctrl+B** full header or short
+- **Ctrl+V** text or HTML · **Ctrl+W** HTML in the browser · **Ctrl+B** full header or short · **Ctrl+H** all headers
 - **Ctrl+T** flat or threaded · **Ctrl+O** shows or hides the folders · **Ctrl+Q** quits
 - **F5** checks for new mail
 - **F2** next theme · **F3** icon set · **F4** colour depth

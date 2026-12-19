@@ -165,7 +165,17 @@ const SECTIONS: &[(&str, &[Action])] = &[
             Action::Undo,
         ],
     ),
-    ("Read", &[Action::ToggleHtml, Action::OpenHtml, Action::OpenText, Action::LoadPictures, Action::FullHeader]),
+    (
+        "Read",
+        &[
+            Action::ToggleHtml,
+            Action::OpenHtml,
+            Action::OpenText,
+            Action::LoadPictures,
+            Action::FullHeader,
+            Action::AllHeaders,
+        ],
+    ),
     ("View", &[Action::ToggleThreads, Action::ToggleSidebar, Action::NextTheme, Action::NextIcons, Action::NextDepth]),
     ("Accounts", &[Action::Sync, Action::AddAccount, Action::AccountSettings, Action::SignIn, Action::RemoveAccount]),
     ("PGP", &[Action::PgpKeys, Action::MakeKey, Action::ImportKey, Action::ExportKey, Action::BackupKey]),
@@ -229,6 +239,8 @@ pub enum Overlay {
     Confirm(Box<crate::lists::Confirm>),
     AccountSettings(Box<crate::accounts::Settings>),
     Keys(crate::crypt::KeyList),
+    /// Every header of a message.
+    Headers(Box<crate::headers::Headers>),
 }
 
 #[derive(Clone)]
@@ -1062,6 +1074,7 @@ impl App {
                 self.reader_scroll = 0;
                 self.toast(if self.full_header { "Full header" } else { "Short header" });
             }
+            Action::AllHeaders => self.open_headers(),
             Action::LoadPictures => self.load_pictures(),
             Action::Send => self.send(),
             Action::SaveDraft => {
@@ -1224,6 +1237,7 @@ impl App {
             // The demo's made-up accounts can't be taken out.
             Action::RemoveAccount => self.live.is_some(),
             Action::OpenText => here.is_some_and(|m| !m.body.is_empty()),
+            Action::AllHeaders => here.is_some(),
             _ => true,
         }
     }
@@ -2120,7 +2134,7 @@ impl App {
                 1 => f.from_name.insert_str(text.lines().next().unwrap_or_default()),
                 _ => f.signature.insert_str(text),
             },
-            Some(Overlay::Confirm(_) | Overlay::Keys(_)) => {}
+            Some(Overlay::Confirm(_) | Overlay::Keys(_) | Overlay::Headers(_)) => {}
             Some(Overlay::Palette(p)) => {
                 p.input.insert_str(text);
                 self.refresh_overlay();
@@ -2185,8 +2199,11 @@ impl App {
 
     fn key_overlay(&mut self, ev: &KeyEvent, key: Key) {
         let palette_key = self.keymap.keys_for(Action::Palette).contains(&key);
+        let headers_key = self.keymap.keys_for(Action::AllHeaders).contains(&key);
         let Some(ov) = self.overlay.as_mut() else { return };
         match ov {
+            Overlay::Headers(_) if headers_key => self.overlay = None,
+            Overlay::Headers(_) => self.key_headers(ev),
             Overlay::Account(_) => self.key_account(ev),
             Overlay::Ask(_) => self.key_ask(ev),
             Overlay::Confirm(_) => self.key_confirm(ev),
@@ -2429,7 +2446,11 @@ impl App {
                 }
             } else if scroll != 0 {
                 let code = if scroll > 0 { KeyCode::Down } else { KeyCode::Up };
-                self.key_overlay(&KeyEvent::new(code, none), Key::new(code, none));
+                // Text goes by three lines at a time, as in the reader.
+                let lines = if matches!(self.overlay, Some(Overlay::Headers(_))) { 3 } else { 1 };
+                for _ in 0..lines {
+                    self.key_overlay(&KeyEvent::new(code, none), Key::new(code, none));
+                }
             }
             return;
         }

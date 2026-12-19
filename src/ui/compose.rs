@@ -22,10 +22,15 @@ use crate::theme::Palette;
 
 const LABEL_W: u16 = 9;
 
-pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyphs) -> Option<Position> {
+/// Where the window goes: centred, with room around it.
+pub fn window(area: Rect) -> Rect {
     let w = area.width.saturating_sub(6).min(100).max(area.width.min(40));
     let h = area.height.saturating_sub(2).min(40).max(area.height.min(12));
-    let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
+    Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
+}
+
+pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyphs) -> Option<Position> {
+    let r = window(area);
     let bg = surface(p);
     let spelling_key = app.keymap.hint(Action::FixSpelling);
     let (title, hints, pgp, format) = {

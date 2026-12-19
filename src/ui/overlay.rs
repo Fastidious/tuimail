@@ -6,7 +6,7 @@ use ratatui::{
     layout::{Position, Rect},
 };
 
-use super::{bold, chrome, fg, fmt, frame, italic, paint, paint_sel, put_hits, surface};
+use super::{bold, chrome, fg, fmt, frame, headers, italic, paint, paint_sel, put_hits, surface};
 use crate::app::{App, Cmd, Files, Overlay, Palette as Commands, PickKind, Picker};
 use crate::editor::LineInput;
 use crate::glyphs::Glyphs;
@@ -22,6 +22,15 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
         app.hits.overlay_area = rect;
         return cursor;
     }
+    // This one keeps its scroll in bounds, and asks the app what to say.
+    if matches!(app.overlay, Some(Overlay::Headers(_)))
+        && let Some(Overlay::Headers(mut h)) = app.overlay.take()
+    {
+        app.hits.overlay_area = headers::render(buf, area, &mut h, app, p, g);
+        app.hits.overlay = hits;
+        app.overlay = Some(Overlay::Headers(h));
+        return None;
+    }
     let (rect, cursor) = match app.overlay.as_ref()? {
         Overlay::Help(page) => {
             let (r, pages) = chrome::help(buf, area, &app.keymap, p, g, *page);
@@ -34,7 +43,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
         Overlay::Account(f) => account(buf, area, f, p, g),
         Overlay::Ask(a) => ask(buf, area, a, p, g),
         Overlay::Confirm(c) => confirm(buf, area, c, p, g),
-        Overlay::AccountSettings(_) => return None,
+        Overlay::AccountSettings(_) | Overlay::Headers(_) => return None,
         Overlay::Keys(k) => key_list(buf, area, k, p, g, &mut hits),
     };
     app.hits.overlay = hits;

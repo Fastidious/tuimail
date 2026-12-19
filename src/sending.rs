@@ -509,6 +509,14 @@ impl App {
         self.queued_at(msg).is_some()
     }
 
+    /// A message in the Outbox as it's kept to be sent; None if it isn't in
+    /// there.
+    pub fn queued_raw(&self, msg: usize) -> Option<Result<Vec<u8>, String>> {
+        let live = self.live.as_ref()?;
+        let q = &live.queue[self.queued_at(msg)?];
+        Some(live.outbox.as_ref()?.raw(&q.item.id))
+    }
+
     /// Where a message in the Outbox stands, for the reader: the words, and
     /// whether it's a problem.
     pub fn outbox_note(&self, msg: usize) -> Option<(String, bool)> {
