@@ -124,10 +124,17 @@ previews the HTML made from the Markdown,
 .B Ctrl+T
 sends plain text only (or with HTML again),
 .B Ctrl+L
-encrypts with PGP. A reply to plain-text mail starts as plain text only.
+encrypts with PGP,
+.B F7
+goes to the next misspelt word and offers what may have been meant.
+A reply to plain-text mail starts as plain text only.
 Plain text goes out as format=flowed, its long lines broken near 72 columns
 for readers that show them as they come and joined again by mail apps that
 know the format.
+.PP
+Misspelt words in what you write are underlined. British and American
+English are built in, and the locale picks one; nothing is sent anywhere to
+be checked.
 Keys can be changed in the configuration's
 .B [keys]
 table.
@@ -157,6 +164,11 @@ Settings include
 .B send_html
 (true sends an HTML part made from the Markdown beside the text; false,
 plain text only),
+.B spelling
+(false leaves misspelt words unmarked),
+.B languages
+(the dictionaries to check against, such as
+.BR "[\(dqen_GB\(dq, \(dqes_ES\(dq]" ),
 .BR full_header ,
 .BR folders ,
 .BR folders_width ,
@@ -166,7 +178,7 @@ and one
 table per account.
 .PP
 What is changed in the app (theme, icons, colour depth, threads, the full
-header, the folders panel, text or HTML, the panes' sizes) is written
+header, the folders panel, text or HTML, spelling, the panes' sizes) is written
 back into the file,
 so tuimail opens as it was left; the rest of the file stays as it was.
 .PP
@@ -179,11 +191,22 @@ Outlook.com signs in with Microsoft in the browser instead.
 .I ~/.config/tuimail/config.toml
 Settings and accounts.
 .TP
+.I ~/.config/tuimail/dictionaries/
+Hunspell dictionaries you add, each an
+.I .aff
+and a
+.I .dic
+file. On Linux those in
+.I /usr/share/hunspell
+are found too.
+.TP
 .IR ~/Library/Caches/tuimail " (macOS), " ~/.cache/tuimail " (Linux)"
 The cache of mail. Safe to delete: it is fetched again.
 .TP
 .IR "~/Library/Application Support/tuimail" " (macOS), " ~/.local/share/tuimail " (Linux)"
-The Outbox, PGP keys, and crash reports (in
+The Outbox, PGP keys, the words you add to the dictionary (in
+.IR words.txt ,
+one to a line), and crash reports (in
 .IR crashes/ ,
 holding no mail).
 .SH ENVIRONMENT
@@ -196,6 +219,9 @@ An icon set, over the configuration.
 .TP
 .BR TERM ", " TERM_PROGRAM ", " COLORTERM
 How many colours the terminal has, and how it takes notifications.
+.TP
+.BR LC_ALL ", " LC_MESSAGES ", " LANG
+The language spelling is checked in, when the configuration names none.
 .TP
 .B TMUX
 Inside tmux, notifications pass through when tmux allows it

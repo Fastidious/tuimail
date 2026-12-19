@@ -1,6 +1,7 @@
 //! Modeless text editing: a one-line input and a soft-wrapping text area.
 //! Keys follow macOS and readline habits (Ctrl+A/E, Ctrl+K, Alt+←/→).
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -69,6 +70,27 @@ impl LineInput {
 
     pub fn set(&mut self, s: &str) {
         *self = LineInput::new(s);
+    }
+
+    pub fn chars(&self) -> &[char] {
+        &self.chars
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    pub fn set_cursor(&mut self, to: usize) {
+        self.go(to);
+    }
+
+    /// Put other text in place of some, and the cursor after it.
+    pub fn replace(&mut self, at: Range<usize>, with: &str) {
+        if at.start <= at.end && at.end <= self.chars.len() {
+            self.cut(at.start, at.end);
+            self.cursor = at.start;
+            self.insert_str(with);
+        }
     }
 
     /// Display width of the text before the cursor.
@@ -183,6 +205,29 @@ impl TextArea {
         self.row = row.min(self.lines.len() - 1);
         self.col = col.min(self.lines[self.row].len());
         self.goal = None;
+    }
+
+    pub fn lines(&self) -> &[Vec<char>] {
+        &self.lines
+    }
+
+    pub fn cursor(&self) -> (usize, usize) {
+        (self.row, self.col)
+    }
+
+    /// Put other text in place of some of a line, as one undo step, and the
+    /// cursor after it.
+    pub fn replace(&mut self, row: usize, at: Range<usize>, with: &str) {
+        if at.start > at.end || self.lines.get(row).is_none_or(|l| at.end > l.len()) {
+            return;
+        }
+        self.last_edit = None;
+        self.snapshot(false);
+        self.last_edit = None;
+        let new: Vec<char> = with.chars().filter(|c| !c.is_control()).collect();
+        self.set_cursor(row, 0);
+        self.col = at.start + new.len();
+        self.lines[row].splice(at, new);
     }
 
     pub fn line(&self, row: usize) -> String {
@@ -551,6 +596,27 @@ mod tests {
         t.handle(&key(KeyCode::Down));
         let (v, x) = t.cursor_visual();
         assert_eq!((v, x), (1, 2));
+    }
+
+    #[test]
+    fn replacing_a_word_is_one_undo_step() {
+        let mut t = TextArea::new("one\nI recieve it");
+        t.set_cursor(1, 12);
+        t.handle(&key(KeyCode::Char('!')));
+        t.replace(1, 2..9, "receive");
+        assert_eq!((t.line(1).as_str(), t.cursor()), ("I receive it!", (1, 9)));
+        t.handle(&key(KeyCode::Char('d')));
+        t.undo();
+        assert_eq!(t.line(1), "I receive it!", "what's typed next is another step");
+        t.undo();
+        assert_eq!((t.line(1).as_str(), t.cursor()), ("I recieve it!", (1, 13)));
+        // Places that aren't there change nothing.
+        t.replace(1, 5..99, "x");
+        t.replace(9, 0..1, "x");
+        assert_eq!(t.text(), "one\nI recieve it!");
+        let mut l = LineInput::new("Teh plan");
+        l.replace(0..3, "The");
+        assert_eq!((l.text().as_str(), l.cursor()), ("The plan", 3));
     }
 
     #[test]

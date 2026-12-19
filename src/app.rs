@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, Mo
 use ratatui::layout::{Position, Rect};
 
 use crate::color::Depth;
-use crate::compose::{Compose, Field};
+use crate::compose::{Compose, Field, Remedy, Spot};
 use crate::data::{Attachment, Contact, Message, Role, Store};
 use crate::editor::{LineInput, Outcome};
 use crate::fuzzy;
@@ -92,6 +92,9 @@ pub struct Hits {
     pub compose_area: Rect,
     pub compose_fields: Vec<(Rect, Field)>,
     pub suggestions: Vec<(Rect, usize)>,
+    /// Words marked as misspelt, and the list open under one.
+    pub misspelt: Vec<(Rect, Spot)>,
+    pub remedies: Vec<(Rect, usize)>,
     pub sidebar_area: Rect,
     pub list_area: Rect,
     pub reader_area: Rect,
@@ -138,9 +141,13 @@ const SECTIONS: &[(&str, &[Action])] = &[
             Action::Encrypt,
             Action::SignOnly,
             Action::LookupKeys,
+            Action::FixSpelling,
         ],
     ),
-    ("Write", &[Action::New, Action::Reply, Action::ReplyAll, Action::Forward, Action::HtmlDefault]),
+    (
+        "Write",
+        &[Action::New, Action::Reply, Action::ReplyAll, Action::Forward, Action::HtmlDefault, Action::CheckSpelling],
+    ),
     (
         "Organise",
         &[
@@ -287,6 +294,8 @@ pub struct Settings {
     /// Send your public key in an Autocrypt header.
     pub autocrypt: bool,
     pub notifications: crate::notify::Mode,
+    /// Mark misspelt words as you write.
+    pub spelling: bool,
 }
 
 impl Default for Settings {
@@ -300,6 +309,7 @@ impl Default for Settings {
             remote_images: true,
             autocrypt: true,
             notifications: crate::notify::Mode::On,
+            spelling: true,
         }
     }
 }
@@ -389,6 +399,7 @@ pub struct App {
     pub web_ok: std::collections::HashSet<usize>,
     pub pictures: crate::pictures::Pictures,
     pub crypt: crate::crypt::Crypt,
+    pub spell: crate::spell::Spelling,
     /// HTML read once per message: (message, hash of the HTML, the result).
     pub html_docs: std::cell::RefCell<HashMap<usize, (u64, std::rc::Rc<crate::html::Doc>)>>,
 }
@@ -492,6 +503,7 @@ impl App {
             pictures: Default::default(),
             html_docs: Default::default(),
             crypt: Default::default(),
+            spell: Default::default(),
         };
         app.rebuild();
         app
@@ -543,6 +555,7 @@ impl App {
                     "full_header" => Flag(self.full_header),
                     "send_html" => Flag(self.settings.send_html),
                     "prefer_html" => Flag(self.settings.prefer_html),
+                    "spelling" => Flag(self.settings.spelling),
                     "folders" => Flag(self.sidebar_visible),
                     "folders_width" => Number(self.sidebar_w.into()),
                     "list_height" => Number(self.list_pct.into()),
@@ -1114,6 +1127,19 @@ impl App {
             }
             Action::SignOnly => self.toggle_sign(),
             Action::LookupKeys => self.lookup_keys(),
+            Action::FixSpelling => self.fix_spelling(),
+            Action::CheckSpelling => {
+                self.settings.spelling = !self.settings.spelling;
+                self.chose("spelling");
+                self.toast(if self.settings.spelling {
+                    "Misspelt words are marked as you write"
+                } else {
+                    "Spelling isn't checked"
+                });
+                if self.compose.is_some() {
+                    self.ready_spelling();
+                }
+            }
         }
     }
 
@@ -1215,6 +1241,7 @@ impl App {
             // Encrypted mail is always signed.
             Action::SignOnly => on(draft?.sign || draft?.encrypt),
             Action::HtmlDefault => parts(self.settings.send_html),
+            Action::CheckSpelling => on(self.settings.spelling),
             Action::ToggleHtml if self.settings.prefer_html => "HTML",
             Action::ToggleHtml => "text",
             Action::Star | Action::ToggleRead => {
@@ -1343,6 +1370,61 @@ impl App {
         self.compose = Some(Box::new(c));
         self.overlay = None;
         self.keep_compose_attachments();
+        self.ready_spelling();
+    }
+
+    /// Have the dictionaries read, and the names you write to known, before
+    /// words are checked.
+    fn ready_spelling(&mut self) {
+        if !self.settings.spelling {
+            return;
+        }
+        let problems = self.spell.load();
+        if !problems.is_empty() {
+            self.warn(problems.join("; "));
+        }
+        let people = self.contacts.iter().map(|c| c.addr.name.as_str());
+        let yours = self.store.accounts.iter().flat_map(|a| [a.name.as_str(), a.from_name.as_str()]);
+        self.spell.know_names(people.chain(yours));
+    }
+
+    /// The next misspelt word, with what to do about it.
+    fn fix_spelling(&mut self) {
+        if !self.settings.spelling {
+            let k = self.keymap.hint(Action::Palette);
+            let name = Action::CheckSpelling.label();
+            return self.toast(format!("Spelling isn't checked · {k} › {name}, outside this window"));
+        }
+        if !self.spell.ready() {
+            return self.warn(self.spell.why_not());
+        }
+        let Some(c) = self.compose.as_deref_mut() else { return };
+        // Asked for, the word at the cursor counts as finished.
+        c.typing = false;
+        match c.next_misspelt(&self.spell) {
+            Some(spot) => c.open_fix(&self.spell, spot),
+            None => {
+                c.fix = None;
+                self.toast("No misspelt words");
+            }
+        }
+    }
+
+    /// Do what's picked in the list under a misspelt word.
+    fn take_remedy(&mut self) {
+        let Some(c) = self.compose.as_deref_mut() else { return };
+        let Some(fix) = c.fix.take() else { return };
+        match fix.remedies.get(fix.sel) {
+            Some(Remedy::Use(word)) => c.correct(fix.spot, word),
+            Some(Remedy::Add) => match self.spell.add(&fix.word) {
+                Ok(()) => self.toast(format!("“{}” is in your dictionary", fix.word)),
+                Err(e) => self.warn(format!("“{}” is right until you quit, but couldn't be kept: {e}", fix.word)),
+            },
+            Some(Remedy::Ignore) => {
+                c.ignored.insert(fix.word);
+            }
+            None => {}
+        }
     }
 
     fn save_draft(&mut self) {
@@ -1452,6 +1534,21 @@ impl App {
 
     fn key_compose(&mut self, ev: &KeyEvent) {
         let Some(c) = self.compose.as_deref_mut() else { return };
+        if let Some(fix) = c.fix.as_mut() {
+            let n = fix.remedies.len();
+            match ev.code {
+                KeyCode::Down => fix.sel = (fix.sel + 1) % n,
+                KeyCode::Up => fix.sel = (fix.sel + n - 1) % n,
+                KeyCode::Enter => return self.take_remedy(),
+                KeyCode::Esc => c.fix = None,
+                // Anything else is typing, and goes on below.
+                _ => {
+                    c.fix = None;
+                    return self.key_compose(ev);
+                }
+            }
+            return;
+        }
         if ev.code == KeyCode::Esc {
             if !c.suggestions.is_empty() {
                 c.suggestions.clear();
@@ -1978,6 +2075,9 @@ impl App {
             // Delete edits the filter while one is being typed.
             let editing_filter = a == Action::Delete && ev.code == KeyCode::Delete && !self.filter.is_empty();
             if !editing_filter {
+                if let Some(c) = self.compose.as_deref_mut().filter(|_| a != Action::FixSpelling) {
+                    c.fix = None;
+                }
                 self.run(a);
                 return;
             }
@@ -2336,6 +2436,14 @@ impl App {
 
         if let Some(c) = self.compose.as_deref_mut() {
             if down {
+                if let Some(&(_, i)) = self.hits.remedies.iter().find(|(r, _)| r.contains(pos)) {
+                    if let Some(fix) = c.fix.as_mut() {
+                        fix.sel = i;
+                    }
+                    return self.take_remedy();
+                }
+                c.fix = None;
+                c.typing = false;
                 if let Some(&(_, i)) = self.hits.suggestions.iter().find(|(r, _)| r.contains(pos)) {
                     c.suggest_sel = i;
                     c.accept_suggestion();
@@ -2351,9 +2459,13 @@ impl App {
                             c.body.set_cursor(s.row, s.start + x.min(len));
                         }
                     }
+                    if let Some(&(_, spot)) = self.hits.misspelt.iter().find(|(r, _)| r.contains(pos)) {
+                        c.open_fix(&self.spell, spot);
+                    }
                 }
             } else if scroll != 0 && self.hits.compose_area.contains(pos) {
                 let code = if scroll > 0 { KeyCode::Down } else { KeyCode::Up };
+                c.fix = None;
                 c.field = Field::Body;
                 for _ in 0..3 {
                     c.handle(&KeyEvent::new(code, none), &self.contacts);
@@ -2758,5 +2870,109 @@ pub(crate) mod tests {
         type_text(&mut a, "trash");
         press(&mut a, "enter");
         assert_eq!(a.store.messages[id].folder, Role::Trash);
+    }
+
+    /// An app with British English to check against, writing a message.
+    fn writing(body: &str) -> App {
+        let mut a = app();
+        a.spell = crate::spell::Spelling::for_locale("en_GB.UTF-8", &Default::default());
+        press(&mut a, "ctrl+n");
+        a.compose.as_mut().unwrap().field = Field::Body;
+        type_text(&mut a, body);
+        a
+    }
+
+    fn draft(a: &App) -> &Compose {
+        a.compose.as_deref().unwrap()
+    }
+
+    #[test]
+    fn f7_goes_through_the_misspelt_words() {
+        let mut a = writing("I recieve teh colour");
+        a.compose.as_mut().unwrap().subject.set("Definately");
+        let word = |a: &App| draft(a).fix.as_ref().map(|f| f.word.clone());
+        // The cursor is at the end: round to the subject, then down the body.
+        for want in ["Definately", "recieve", "teh", "Definately", "recieve"] {
+            press(&mut a, "f7");
+            assert_eq!(word(&a).as_deref(), Some(want));
+        }
+        press(&mut a, "enter");
+        assert_eq!(draft(&a).body.line(0), "I receive teh colour");
+        assert_eq!((draft(&a).body.cursor(), word(&a)), ((0, 9), None), "after the word, the list gone");
+        assert!(draft(&a).dirty);
+        press(&mut a, "ctrl+z");
+        assert_eq!(draft(&a).body.line(0), "I recieve teh colour");
+        // Others than the first; round the ends of the list.
+        press(&mut a, "f7");
+        press(&mut a, "f7");
+        assert_eq!(word(&a).as_deref(), Some("teh"));
+        press(&mut a, "down");
+        let second = draft(&a).fix.as_ref().unwrap().remedies[1].clone();
+        press(&mut a, "enter");
+        let Remedy::Use(second) = second else { panic!("{second:?}") };
+        assert_eq!(draft(&a).body.line(0), format!("I recieve {second} colour"));
+        // In the subject.
+        a.compose.as_mut().unwrap().field = Field::To;
+        press(&mut a, "f7");
+        press(&mut a, "enter");
+        assert_eq!((draft(&a).subject.text().as_str(), draft(&a).field), ("Definitely", Field::Subject));
+        // Esc closes the list, and only then the window; typing goes on typing.
+        press(&mut a, "f7");
+        press(&mut a, "esc");
+        assert!(a.compose.is_some() && word(&a).is_none());
+        press(&mut a, "f7");
+        type_text(&mut a, "d");
+        assert_eq!((draft(&a).body.line(0), word(&a)), (format!("I recieved {second} colour"), None));
+        // Any other action closes it as well.
+        press(&mut a, "f7");
+        assert!(word(&a).is_some());
+        press(&mut a, "ctrl+s");
+        assert!(word(&a).is_none());
+        let mut a = writing("All is well here");
+        press(&mut a, "f7");
+        assert!(word(&a).is_none() && a.toast.as_ref().unwrap().0.contains("No misspelt words"));
+    }
+
+    #[test]
+    fn words_can_be_added_or_ignored() {
+        let mut a = writing("qwzx and tuimail and qwzx");
+        press(&mut a, "ctrl+home");
+        press(&mut a, "f7");
+        press(&mut a, "up"); // the last: ignore it here
+        press(&mut a, "enter");
+        press(&mut a, "f7");
+        assert_eq!(draft(&a).fix.as_ref().unwrap().word, "tuimail", "both are ignored");
+        press(&mut a, "up");
+        press(&mut a, "up");
+        press(&mut a, "enter");
+        assert!(a.toast.as_ref().unwrap().0.contains("“tuimail” is in your dictionary"));
+        press(&mut a, "f7");
+        assert!(draft(&a).fix.is_none());
+        // The next message knows the one, not the other.
+        let spell = std::mem::take(&mut a.spell);
+        let mut b = writing("");
+        b.spell = spell;
+        type_text(&mut b, "qwzx and tuimail ");
+        press(&mut b, "ctrl+home");
+        press(&mut b, "f7");
+        press(&mut b, "f7");
+        assert_eq!(draft(&b).fix.as_ref().unwrap().word, "qwzx");
+    }
+
+    #[test]
+    fn spelling_can_be_off_or_have_no_dictionary() {
+        let mut a = writing("teh ");
+        a.run(Action::CheckSpelling);
+        assert!(a.unsaved.contains("spelling"));
+        assert!(matches!(a.choices(&a.unsaved)[..], [("spelling", crate::config::Setting::Flag(false))]));
+        press(&mut a, "f7");
+        assert!(draft(&a).fix.is_none() && a.toast.as_ref().unwrap().0.contains("Check spelling as you write"));
+        a.run(Action::CheckSpelling);
+        press(&mut a, "f7");
+        assert!(draft(&a).fix.is_some());
+        let mut a = writing("");
+        a.spell = crate::spell::Spelling::for_locale("de_DE.UTF-8", &Default::default());
+        press(&mut a, "f7");
+        assert!(a.toast.as_ref().unwrap().0.contains("de_DE"));
     }
 }

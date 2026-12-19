@@ -447,6 +447,7 @@ pub(crate) mod tests {
         // Each switch says one thing, then the other once it's run.
         for (act, before, after) in [
             (Action::HtmlDefault, "with HTML", "text only"),
+            (Action::CheckSpelling, "on", "off"),
             (Action::ToggleHtml, "text", "HTML"),
             (Action::FullHeader, "short", "full"),
             (Action::ToggleThreads, "flat", "threaded"),
@@ -854,6 +855,126 @@ pub(crate) mod tests {
             assert!(time_cols.windows(2).all(|p| p[0] == p[1]), "{w}: times line up: {time_cols:?}");
             let first = ends[0].1;
             assert!(ends.iter().all(|(_, e)| *e == first), "{w}: row ends line up: {ends:?}");
+        }
+    }
+
+    /// The underlined words of the compose window, as drawn.
+    fn marked(a: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, a)).unwrap();
+        let buf = t.backend().buffer();
+        let r = a.hits.compose_area;
+        let mut out = Vec::new();
+        for y in r.top()..r.bottom() {
+            let mut word = String::new();
+            for x in r.left()..r.right() {
+                let cell = &buf[(x, y)];
+                if cell.modifier.contains(Modifier::UNDERLINED) {
+                    word.push_str(cell.symbol());
+                } else if !word.is_empty() {
+                    out.push(std::mem::take(&mut word));
+                }
+            }
+        }
+        out
+    }
+
+    fn spelling(theme: usize, icons: IconSet, depth: Depth, body: &str) -> App {
+        use crate::compose::Field;
+        let mut a = app(theme, icons, depth, false);
+        a.spell = crate::spell::Spelling::for_locale("en_GB", &Default::default());
+        a.run(Action::New);
+        let c = a.compose.as_mut().unwrap();
+        c.field = Field::Body;
+        c.body = crate::editor::TextArea::new(body);
+        a
+    }
+
+    #[test]
+    fn misspelt_words_are_underlined() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+        let mut a = spelling(0, IconSet::Unicode, Depth::True, "");
+        let typed = |a: &mut App, s: &str| s.chars().for_each(|c| a.on_key(KeyEvent::from(KeyCode::Char(c))));
+        typed(&mut a, "漢字 teh");
+        assert!(marked(&mut a, 120, 40).is_empty(), "still being typed");
+        typed(&mut a, " plan");
+        assert_eq!(marked(&mut a, 120, 40), ["teh"], "past wide characters");
+        // Going back to it isn't typing it.
+        for _ in 0..5 {
+            a.on_key(KeyEvent::from(KeyCode::Left));
+        }
+        assert_eq!(marked(&mut a, 120, 40), ["teh"]);
+
+        // Quotes and signatures aren't yours to correct; the subject is.
+        let body = "I recieve `teh` http://teh.example\n\n-- \nSam Qwzx\n\nOn Thu, Ada wrote:\n> teh eror";
+        let mut a = spelling(0, IconSet::Unicode, Depth::True, body);
+        a.compose.as_mut().unwrap().subject.set("Abuot it");
+        assert_eq!(marked(&mut a, 120, 40), ["Abuot", "recieve"]);
+        assert!(render_text(&mut a, 120, 40).contains("F7 spelling"));
+        // The window still knows where each is.
+        let at = a.hits.misspelt[1].0;
+        let click = |a: &mut App, column, row| {
+            let kind = MouseEventKind::Down(MouseButton::Left);
+            a.on_mouse(MouseEvent { kind, column, row, modifiers: ratatui::crossterm::event::KeyModifiers::empty() });
+        };
+        click(&mut a, at.x + 2, at.y);
+        let text = render_text(&mut a, 120, 40);
+        for want in ["receive", "Add to dictionary", "Ignore in this message", "“recieve”", "Enter choose", "F7 next"]
+        {
+            assert!(text.contains(want), "{want}: {text}");
+        }
+        let first = a.hits.remedies[0].0;
+        assert_eq!(first.y, at.y + 1, "right under the word");
+        click(&mut a, first.x + 3, first.y);
+        assert_eq!(a.compose.as_ref().unwrap().body.line(0), "I receive `teh` http://teh.example");
+        assert_eq!(marked(&mut a, 120, 40), ["Abuot"]);
+        a.settings.spelling = false;
+        assert!(marked(&mut a, 120, 40).is_empty());
+
+        // A long subject scrolls sideways with the cursor, and its marks too.
+        let mut a = spelling(0, IconSet::Unicode, Depth::True, "");
+        let c = a.compose.as_mut().unwrap();
+        c.field = crate::compose::Field::Subject;
+        c.subject.set(&format!("Abuot {} teh end", "word ".repeat(30)));
+        assert_eq!(marked(&mut a, 120, 40), ["teh"]);
+        a.compose.as_mut().unwrap().subject.set_cursor(0);
+        assert_eq!(marked(&mut a, 120, 40), ["Abuot"]);
+
+        // A word at a wrapped line's start, and one longer than a line.
+        let long = "q".repeat(60);
+        let mut a = spelling(0, IconSet::Unicode, Depth::True, &format!("{} teh {long}", "word ".repeat(17)));
+        let marks = marked(&mut a, 60, 40);
+        assert!(marks.contains(&"teh".to_string()), "{marks:?}");
+        assert_eq!(marks.concat().matches('q').count(), 60, "{marks:?}");
+    }
+
+    #[test]
+    fn the_spelling_list_fits_everywhere() {
+        use crate::keys::Action::FixSpelling;
+        let body = format!("teh start\n{}and the eror", "a line\n".repeat(60));
+        for theme in 0..THEMES.len() {
+            let icons = [IconSet::Nerd, IconSet::Unicode, IconSet::Ascii][theme % 3];
+            let depth = [Depth::True, Depth::Ansi256, Depth::Ansi16][theme % 3];
+            for (w, h) in [(40, 10), (40, 12), (63, 20), (80, 24), (132, 43), (220, 70)] {
+                let mut a = spelling(theme, icons, depth, &body);
+                a.compose.as_mut().unwrap().subject.set("Abuot");
+                for word in ["teh", "eror", "Abuot"] {
+                    a.run(FixSpelling);
+                    render_text(&mut a, w, h);
+                    let n = a.compose.as_ref().unwrap().fix.as_ref().unwrap().remedies.len();
+                    // The one picked can be seen, whichever it is.
+                    for i in 0..n {
+                        assert_eq!(a.compose.as_ref().unwrap().fix.as_ref().unwrap().sel, i);
+                        let text = render_text(&mut a, w, h);
+                        assert!(a.hits.remedies.iter().any(|r| r.1 == i), "{word} {i} at {w}×{h}:\n{text}");
+                        assert!(text.contains(word), "{word} at {w}×{h}:\n{text}");
+                        for (r, _) in &a.hits.remedies {
+                            assert_eq!(r.intersection(a.hits.compose_area), *r, "inside the window");
+                        }
+                        a.on_key(ratatui::crossterm::event::KeyEvent::from(ratatui::crossterm::event::KeyCode::Down));
+                    }
+                }
+            }
         }
     }
 }

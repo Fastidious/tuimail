@@ -5,17 +5,19 @@
 use ratatui::{
     buffer::Buffer,
     layout::{Position, Rect},
-    style::Style,
+    style::{Modifier, Style},
 };
+use unicode_width::UnicodeWidthChar;
 
 use super::{account_color, bold, fg, fmt, frame, italic, paint, paint_sel, surface};
 use crate::app::App;
-use crate::compose::{Compose, Field};
+use crate::compose::{Compose, Field, Fix, Remedy, Spot};
 use crate::data::Addr;
 use crate::editor::LineInput;
 use crate::glyphs::Glyphs;
 use crate::keys::Action;
 use crate::markdown;
+use crate::spell::{self, Spelling};
 use crate::theme::Palette;
 
 const LABEL_W: u16 = 9;
@@ -25,6 +27,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
     let h = area.height.saturating_sub(2).min(40).max(area.height.min(12));
     let r = Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h);
     let bg = surface(p);
+    let spelling_key = app.keymap.hint(Action::FixSpelling);
     let (title, hints, pgp, format) = {
         let c = app.compose.as_deref()?;
         let km = &app.keymap;
@@ -33,19 +36,23 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
             if k.is_empty() { String::new() } else { format!("{k} {what}") }
         };
         let keyed = app.crypt.secret_for(&app.store.accounts[c.account].address).is_some();
-        let hints = [
-            hint(Action::Send, "send"),
-            if c.html { hint(Action::Preview, if c.preview { "edit" } else { "preview" }) } else { String::new() },
-            hint(Action::Attach, "attach"),
-            hint(Action::PlainText, if c.html { "plain" } else { "HTML" }),
-            if keyed {
-                hint(Action::Encrypt, if c.encrypt { "don't encrypt" } else { "encrypt" })
-            } else {
-                String::new()
-            },
-            hint(Action::SaveDraft, "save"),
-            "Esc close".to_string(),
-        ];
+        let hints = if c.fix.is_some() {
+            vec!["Enter choose".to_string(), hint(Action::FixSpelling, "next"), "Esc close".to_string()]
+        } else {
+            vec![
+                hint(Action::Send, "send"),
+                if c.html { hint(Action::Preview, if c.preview { "edit" } else { "preview" }) } else { String::new() },
+                hint(Action::Attach, "attach"),
+                hint(Action::PlainText, if c.html { "plain" } else { "HTML" }),
+                if keyed {
+                    hint(Action::Encrypt, if c.encrypt { "don't encrypt" } else { "encrypt" })
+                } else {
+                    String::new()
+                },
+                hint(Action::SaveDraft, "save"),
+                "Esc close".to_string(),
+            ]
+        };
         let format = if c.html { "text and HTML" } else { "plain text only" };
         (c.title(), hints, app.compose_pgp_note(c), format)
     };
@@ -53,7 +60,9 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
     let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
     let accounts: Vec<(String, String, f32)> =
         app.store.accounts.iter().map(|a| (a.name.to_string(), a.address.to_string(), a.hue)).collect();
+    let spell = Some(&app.spell).filter(|s| app.settings.spelling && s.ready());
     let c = app.compose.as_deref_mut()?;
+    let mut marks: Vec<(Rect, Spot)> = Vec::new();
 
     // Saved state, top right.
     let state = if c.preview {
@@ -120,6 +129,14 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
             }
             Field::Subject => {
                 let pos = line(buf, inner, x_val, y, val_w, &c.subject, focused, "No subject", bold(p.strong), p);
+                if let Some(sp) = spell {
+                    // Scrolled sideways by as much as the cursor was moved.
+                    let off = c.subject.cursor_x() as i32 - (pos.x - x_val) as i32;
+                    let clip = Rect::new(x_val, y, val_w, 1).intersection(inner);
+                    for s in c.misspelt_in(sp, Field::Subject, 0) {
+                        mark(buf, clip, y, c.subject.chars(), 0, off, s, &c.fix, p, &mut marks);
+                    }
+                }
                 if focused {
                     cursor = Some(pos);
                 }
@@ -188,11 +205,15 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
     // Footer: a warning, or the keys that matter here.
     let foot_y = inner.bottom().saturating_sub(1);
     let body_rect = Rect::new(x_label, y + 1, inner.right().saturating_sub(x_label + 2), foot_y.saturating_sub(y + 2));
-    if let Some(wmsg) = &c.warning {
+    let mut x = x_label;
+    if let Some(fix) = &c.fix {
+        let room = inner.right().saturating_sub(x_label + 2) / 2;
+        x = paint::put_fit(buf, inner, x, foot_y, &format!("“{}”", fix.word), room, bold(p.flag)) + 3;
+    }
+    if let Some(wmsg) = c.warning.as_ref().filter(|_| c.fix.is_none()) {
         let x = paint::put(buf, inner, x_label, foot_y, g.flag, fg(p.flag));
         paint::put_fit(buf, inner, x + 1, foot_y, wmsg, inner.right().saturating_sub(x + 3), bold(p.flag));
     } else {
-        let mut x = x_label;
         let end = inner.right();
         for h in hints.iter().filter(|h| !h.is_empty()) {
             let w = fmt::width(h) as u16;
@@ -219,7 +240,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
                 paint::put_line(buf, body_rect, body_rect.x, body_rect.y + i as u16, l);
             }
         } else {
-            let pos = body(buf, body_rect, c, focused, p);
+            let pos = body(buf, body_rect, c, focused, spell, &mut marks, p);
             if focused {
                 cursor = Some(pos);
             }
@@ -252,6 +273,17 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
         }
     }
 
+    // What to do about a misspelt word, under it or over it.
+    let mut remedy_hits = Vec::new();
+    if let Some(fix) = &c.fix {
+        let at = marks.iter().find(|(_, s)| *s == fix.spot).map(|(r, _)| *r);
+        remedy_hits = remedies(buf, inner, fix, at, p, g);
+    } else if !marks.is_empty() && !spelling_key.is_empty() {
+        paint::put(buf, r, r.x + 3, r.bottom() - 1, &format!(" {spelling_key} spelling "), italic(p.faint));
+    }
+
+    app.hits.misspelt = marks;
+    app.hits.remedies = remedy_hits;
     app.hits.compose_area = r;
     app.hits.compose_fields = fields;
     app.hits.suggestions = sugg_hits;
@@ -309,8 +341,89 @@ fn people(buf: &mut Buffer, clip: Rect, x: u16, y: u16, w: u16, text: &str, p: &
     }
 }
 
+/// Underline a misspelt word, or what there is of it here, in a line whose
+/// characters from `from` on are drawn at `clip`, scrolled sideways by `off`
+/// columns.
+#[allow(clippy::too_many_arguments)]
+fn mark(
+    buf: &mut Buffer,
+    clip: Rect,
+    y: u16,
+    line: &[char],
+    from: usize,
+    off: i32,
+    s: Spot,
+    fix: &Option<Fix>,
+    p: &Palette,
+    marks: &mut Vec<(Rect, Spot)>,
+) {
+    let cols = |a: usize, b: usize| line[a..b].iter().map(|c| c.width().unwrap_or(0)).sum::<usize>() as i32;
+    let (start, end) = (s.start.max(from), s.end.min(line.len()));
+    let left = cols(from, start) - off;
+    let right = (left + cols(start, end.max(start))).min(clip.width as i32);
+    let left = left.max(0);
+    if right <= left {
+        return;
+    }
+    let r = Rect::new(clip.x + left as u16, y, (right - left) as u16, 1).intersection(clip);
+    let open = fix.as_ref().is_some_and(|f| f.spot == s);
+    let style = if open { bold(p.sel_fg).bg(p.sel_bg) } else { fg(p.flag) };
+    buf.set_style(r, style.add_modifier(Modifier::UNDERLINED));
+    marks.push((r, s));
+}
+
+/// The list under a misspelt word: what may have been meant, then adding it
+/// to your dictionary or ignoring it. Returns where each row is.
+fn remedies(buf: &mut Buffer, inner: Rect, fix: &Fix, at: Option<Rect>, p: &Palette, g: &Glyphs) -> Vec<(Rect, usize)> {
+    let label = |r: &Remedy| match r {
+        Remedy::Use(w) => w.clone(),
+        Remedy::Add => "Add to dictionary".to_string(),
+        Remedy::Ignore => "Ignore in this message".to_string(),
+    };
+    let widest = fix.remedies.iter().map(|r| fmt::width(&label(r))).max().unwrap_or(0) as u16;
+    let w = (widest + 4).min(inner.width);
+    let n = fix.remedies.len() as u16;
+    // The footer says what the keys do, so it stays in view. Where the word
+    // itself has no room on the screen, the list goes above the footer.
+    let floor = inner.bottom().saturating_sub(1);
+    let at = at.unwrap_or(Rect::new(inner.x + 2, floor, 1, 1));
+    let below = floor.saturating_sub(at.y + 1);
+    let above = at.y.saturating_sub(inner.y);
+    let (y, h) =
+        if below >= n || below >= above { (at.y + 1, n.min(below)) } else { (at.y - n.min(above), n.min(above)) };
+    let x = at.x.saturating_sub(2).min(inner.right().saturating_sub(w)).max(inner.x);
+    let r = Rect::new(x, y, w, h);
+    let bg = paint::lerp(surface(p), p.strong, 0.06);
+    paint::fill(buf, r, bg);
+    let skip = (fix.sel + 1).saturating_sub(h as usize);
+    let mut hits = Vec::new();
+    for (i, remedy) in fix.remedies.iter().enumerate().skip(skip).take(h as usize) {
+        let row = Rect::new(r.x, r.y + (i - skip) as u16, r.width, 1);
+        let picked = i == fix.sel;
+        if picked {
+            paint_sel(buf, row, p, g, true, bg);
+        }
+        let style = match remedy {
+            _ if picked => bold(p.strong),
+            Remedy::Use(_) => fg(p.fg),
+            _ => fg(p.dim),
+        };
+        paint::put_fit(buf, row, row.x + 2, row.y, &label(remedy), row.width.saturating_sub(3), style);
+        hits.push((row, i));
+    }
+    hits
+}
+
 /// The body editor, soft-wrapped; returns the cursor position.
-fn body(buf: &mut Buffer, r: Rect, c: &mut Compose, focused: bool, p: &Palette) -> Position {
+fn body(
+    buf: &mut Buffer,
+    r: Rect,
+    c: &mut Compose,
+    focused: bool,
+    spell: Option<&Spelling>,
+    marks: &mut Vec<(Rect, Spot)>,
+    p: &Palette,
+) -> Position {
     c.body.width = r.width as usize;
     c.body.height = r.height as usize;
     if focused {
@@ -329,6 +442,8 @@ fn body(buf: &mut Buffer, r: Rect, c: &mut Compose, focused: bool, p: &Palette) 
             .find(|(_, l)| l.starts_with('>') || (l.starts_with("On ") && l.ends_with("wrote:")))
             .map(|(i, _)| i);
     }
+    let own = spell.map(|_| spell::own_lines(c.body.lines())).unwrap_or_default();
+    let mut wrong: (usize, Vec<Spot>) = (usize::MAX, Vec::new());
     for (i, s) in segs.iter().skip(c.body.scroll).take(r.height as usize).enumerate() {
         let full = c.body.line(s.row);
         let in_sig = sig_row.is_some_and(|sr| s.row >= sr) && quote_after_sig.is_none_or(|q| s.row < q);
@@ -342,6 +457,14 @@ fn body(buf: &mut Buffer, r: Rect, c: &mut Compose, focused: bool, p: &Palette) 
             fg(p.fg)
         };
         paint::put(buf, r, r.x, r.y + i as u16, &c.body.seg_text(*s), style);
+        let Some(sp) = spell.filter(|_| own[s.row]) else { continue };
+        if wrong.0 != s.row {
+            wrong = (s.row, c.misspelt_in(sp, Field::Body, s.row));
+        }
+        let line = &c.body.lines()[s.row][..s.end];
+        for w in wrong.1.iter().filter(|w| w.start < s.end && w.end > s.start) {
+            mark(buf, r, r.y + i as u16, line, s.start, 0, *w, &c.fix, p, marks);
+        }
     }
     let (v, x) = c.body.cursor_visual();
     let vy = v.saturating_sub(c.body.scroll) as u16;

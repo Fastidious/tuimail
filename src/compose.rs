@@ -1,5 +1,6 @@
 //! The compose window's state: fields, body, attachments, suggestions.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use chrono::Local;
@@ -8,6 +9,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::data::{Addr, Attachment, Contact, Message, Role, Store};
 use crate::editor::{LineInput, Outcome, TextArea};
 use crate::markdown;
+use crate::spell::{self, Spelling};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
@@ -27,6 +29,33 @@ pub enum Field {
     Subject,
     Attachments,
     Body,
+}
+
+/// A misspelt word: in the subject (row 0) or a row of the body, its
+/// characters `start..end`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Spot {
+    pub field: Field,
+    pub row: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// What to do about a misspelt word.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Remedy {
+    Use(String),
+    Add,
+    Ignore,
+}
+
+/// The list open under a misspelt word.
+#[derive(Clone, Debug)]
+pub struct Fix {
+    pub spot: Spot,
+    pub word: String,
+    pub remedies: Vec<Remedy>,
+    pub sel: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +91,12 @@ pub struct Compose {
     /// Send an HTML part made from the Markdown along with the text, or
     /// the text alone.
     pub html: bool,
+    /// The last key changed the text: the word at the cursor may not be
+    /// finished, so it isn't marked as misspelt yet.
+    pub typing: bool,
+    /// Words to leave unmarked in this message.
+    pub ignored: HashSet<String>,
+    pub fix: Option<Fix>,
 }
 
 /// Whether a message came with HTML: a reply to plain text answers in
@@ -125,6 +160,9 @@ impl Compose {
             encrypt: false,
             sign: false,
             html: true,
+            typing: false,
+            ignored: HashSet::new(),
+            fix: None,
         }
     }
 
@@ -275,6 +313,82 @@ impl Compose {
         self.last_edit = Instant::now();
         self.warning = None;
         self.confirm = false;
+        self.fix = None;
+        self.typing = false;
+    }
+
+    // ── spelling ─────────────────────────────────────────────────────────
+
+    /// The misspelt words in a line of the subject or the body, but for the
+    /// one being typed.
+    pub fn misspelt_in(&self, sp: &Spelling, field: Field, row: usize) -> Vec<Spot> {
+        let (line, cursor) = match field {
+            Field::Subject => (self.subject.chars(), (0, self.subject.cursor())),
+            Field::Body => match self.body.lines().get(row) {
+                Some(l) => (l.as_slice(), self.body.cursor()),
+                None => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        sp.misspelt(line, &self.ignored)
+            .into_iter()
+            .filter(|r| {
+                let here = self.field == field && cursor.0 == row && r.start < cursor.1 && cursor.1 <= r.end;
+                !(self.typing && here)
+            })
+            .map(|r| Spot { field, row, start: r.start, end: r.end })
+            .collect()
+    }
+
+    /// The next misspelt word: from the open list on, or from the cursor,
+    /// and round to the start again.
+    pub fn next_misspelt(&self, sp: &Spelling) -> Option<Spot> {
+        let own = spell::own_lines(self.body.lines());
+        let mut all = self.misspelt_in(sp, Field::Subject, 0);
+        all.extend((0..own.len()).filter(|&r| own[r]).flat_map(|r| self.misspelt_in(sp, Field::Body, r)));
+        let place = |s: &Spot| (s.field == Field::Body, s.row, s.end);
+        let next = match &self.fix {
+            Some(f) => all.iter().find(|s| place(s) > place(&f.spot)),
+            None => {
+                let from = match self.field {
+                    Field::Body => (true, self.body.cursor().0, self.body.cursor().1),
+                    Field::Attachments => (true, 0, 0),
+                    Field::Subject => (false, 0, self.subject.cursor()),
+                    _ => (false, 0, 0),
+                };
+                all.iter().find(|s| place(s) >= from)
+            }
+        };
+        next.or(all.first()).copied()
+    }
+
+    /// Go to a misspelt word and open the list of what to do about it.
+    pub fn open_fix(&mut self, sp: &Spelling, spot: Spot) {
+        let line = match spot.field {
+            Field::Subject => self.subject.chars(),
+            _ => self.body.lines().get(spot.row).map(Vec::as_slice).unwrap_or_default(),
+        };
+        let Some(word) = line.get(spot.start..spot.end).map(|w| w.iter().collect::<String>()) else { return };
+        match spot.field {
+            Field::Subject => self.subject.set_cursor(spot.end),
+            _ => self.body.set_cursor(spot.row, spot.end),
+        }
+        self.field = spot.field;
+        self.preview = false;
+        self.typing = false;
+        self.suggestions.clear();
+        let mut remedies: Vec<Remedy> = sp.suggest(&word).into_iter().map(Remedy::Use).collect();
+        remedies.extend([Remedy::Add, Remedy::Ignore]);
+        self.fix = Some(Fix { spot, word, remedies, sel: 0 });
+    }
+
+    /// Put the right word in place of the misspelt one.
+    pub fn correct(&mut self, spot: Spot, with: &str) {
+        match spot.field {
+            Field::Subject => self.subject.replace(spot.start..spot.end, with),
+            _ => self.body.replace(spot.row, spot.start..spot.end, with),
+        }
+        self.touched();
     }
 
     /// Parse a recipient field into addresses, collecting entries that
@@ -501,9 +615,13 @@ impl Compose {
                 match self.body.handle(k) {
                     Outcome::Edited => {
                         self.touched();
+                        self.typing = true;
                         true
                     }
-                    Outcome::Moved => true,
+                    Outcome::Moved => {
+                        self.typing = false;
+                        true
+                    }
                     Outcome::Ignored => false,
                 }
             }
@@ -523,10 +641,14 @@ impl Compose {
                 match input.handle(k) {
                     Outcome::Edited => {
                         self.touched();
+                        self.typing = true;
                         self.suggest(contacts);
                         true
                     }
-                    Outcome::Moved => true,
+                    Outcome::Moved => {
+                        self.typing = false;
+                        true
+                    }
                     Outcome::Ignored => false,
                 }
             }

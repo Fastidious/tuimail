@@ -40,6 +40,7 @@ mod seal;
 mod search;
 mod sending;
 mod smtp;
+mod spell;
 mod sync;
 mod theme;
 mod ui;
@@ -85,6 +86,14 @@ fn main() {
         eprintln!("tuimail: {e}");
         std::process::exit(1);
     }
+}
+
+/// The language the system is set to, such as en_GB.UTF-8.
+fn locale() -> String {
+    ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .find_map(|v| std::env::var(v).ok().filter(|s| !s.is_empty()))
+        .unwrap_or_default()
 }
 
 fn start() -> io::Result<()> {
@@ -170,6 +179,19 @@ fn start() -> io::Result<()> {
         remote_images,
         autocrypt: cfg.autocrypt.unwrap_or(true),
         notifications,
+        spelling: cfg.spelling.unwrap_or(true),
+    };
+    let places = spell::Places {
+        yours: config::path().filter(|_| use_config).map(|p| p.with_file_name("dictionaries")),
+        system: if cfg!(target_os = "linux") { vec!["/usr/share/hunspell".into()] } else { Vec::new() },
+    };
+    let spelling = match &cfg.languages {
+        Some(names) => {
+            let (s, wrong) = spell::Spelling::named(&names.list(), &places);
+            problems.extend(wrong);
+            s
+        }
+        None => spell::Spelling::for_locale(&locale(), &places),
     };
 
     let mut demo = false;
@@ -246,6 +268,7 @@ fn start() -> io::Result<()> {
         app.list_pct = h.clamp(20, 80);
     }
     app.remember = use_config && dump.is_none();
+    app.spell = spelling;
     if !problems.is_empty() {
         let path = config::path().map(|p| config::shown(&p)).unwrap_or_default();
         app.warn(format!("{path}: {}", problems.join("; ")));
@@ -254,6 +277,7 @@ fn start() -> io::Result<()> {
     // in the data folder, with the secret halves in the keychain.
     if app.live.is_some() {
         if let Some(dir) = outbox::data_dir() {
+            app.spell.keep_words_in(dir.join("words.txt"));
             app.crypt = crypt::Crypt::open(dir);
         }
     } else {

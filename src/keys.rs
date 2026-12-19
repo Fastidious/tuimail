@@ -55,6 +55,8 @@ pub enum Action {
     Encrypt,
     SignOnly,
     LookupKeys,
+    FixSpelling,
+    CheckSpelling,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,7 +70,7 @@ pub enum Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 48] = [
+    pub const ALL: [Action; 50] = [
         Action::Quit,
         Action::Help,
         Action::Palette,
@@ -117,6 +119,8 @@ impl Action {
         Action::Encrypt,
         Action::SignOnly,
         Action::LookupKeys,
+        Action::FixSpelling,
+        Action::CheckSpelling,
     ];
 
     /// The name used in the config file.
@@ -170,6 +174,8 @@ impl Action {
             Action::Encrypt => "encrypt",
             Action::SignOnly => "sign",
             Action::LookupKeys => "look_up_keys",
+            Action::FixSpelling => "fix_spelling",
+            Action::CheckSpelling => "check_spelling",
         }
     }
 
@@ -224,12 +230,19 @@ impl Action {
             Action::Encrypt => "Encrypt",
             Action::SignOnly => "Sign this message",
             Action::LookupKeys => "Look up keys",
+            Action::FixSpelling => "Fix spelling…",
+            Action::CheckSpelling => "Check spelling as you write",
         }
     }
 
     pub fn scope(self) -> Scope {
         match self {
-            Action::Quit | Action::Help | Action::NextTheme | Action::NextIcons | Action::NextDepth => Scope::Global,
+            Action::Quit
+            | Action::Help
+            | Action::NextTheme
+            | Action::NextIcons
+            | Action::NextDepth
+            | Action::CheckSpelling => Scope::Global,
             Action::Send
             | Action::SaveDraft
             | Action::Attach
@@ -237,7 +250,8 @@ impl Action {
             | Action::Encrypt
             | Action::PlainText
             | Action::SignOnly
-            | Action::LookupKeys => Scope::Compose,
+            | Action::LookupKeys
+            | Action::FixSpelling => Scope::Compose,
             _ => Scope::Main,
         }
     }
@@ -401,6 +415,7 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+p", Action::Preview),
     ("ctrl+l", Action::Encrypt),
     ("f5", Action::Sync),
+    ("f7", Action::FixSpelling),
 ];
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -408,6 +423,16 @@ const DEFAULTS: &[(&str, Action)] = &[
 pub enum KeyList {
     One(String),
     Many(Vec<String>),
+}
+
+impl KeyList {
+    /// One or many, as a list.
+    pub fn list(&self) -> Vec<String> {
+        match self {
+            KeyList::One(s) => vec![s.clone()],
+            KeyList::Many(v) => v.clone(),
+        }
+    }
 }
 
 impl Keymap {

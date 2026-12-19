@@ -63,6 +63,8 @@ archives:
       - examples/config.toml
       - src: doc/tuimail.1
         strip_parent: true
+      - src: assets/dictionaries/LICENSE-SCOWL
+        strip_parent: true
 
 checksum:
   name_template: "{{ .ProjectName }}_{{ .Version }}_checksums.txt"

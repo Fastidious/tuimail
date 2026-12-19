@@ -40,6 +40,11 @@ pub struct Config {
     pub images: Option<String>,
     /// "ask" (default): pictures from the web load when you ask; "never".
     pub remote_images: Option<String>,
+    /// Mark misspelt words as you write (default true).
+    pub spelling: Option<bool>,
+    /// The dictionaries to check against: en_GB, en_US, or ones you add.
+    /// Left out, the system's language decides.
+    pub languages: Option<KeyList>,
     /// Signature per sending address.
     pub signatures: HashMap<String, String>,
     pub keys: HashMap<String, KeyList>,
@@ -330,6 +335,17 @@ mod tests {
         let c: Config = toml::from_str(include_str!("../examples/config.toml")).unwrap();
         assert_eq!(c.theme.as_deref(), Some("lantern"));
         assert!(c.keys.contains_key("archive"));
+        assert_eq!(c.spelling, Some(true));
+        // One language needs no list.
+        for (text, want) in [("\"en_GB\"", vec!["en_GB"]), ("[\"en_GB\", \"es_ES\"]", vec!["en_GB", "es_ES"])] {
+            let c: Config = toml::from_str(&format!("languages = {text}")).unwrap();
+            assert_eq!(c.languages.unwrap().list(), want);
+        }
+        // Every action that can have a key is named.
+        let named = include_str!("../examples/config.toml");
+        for a in crate::keys::Action::ALL {
+            assert!(named.contains(a.name()), "{}", a.name());
+        }
     }
 
     #[test]

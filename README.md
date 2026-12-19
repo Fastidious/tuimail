@@ -10,8 +10,8 @@ server, so your other apps keep working; tuimail keeps a local cache, so
 reading, threads and full-text search are instant and work offline. Every
 key is a Ctrl combination, there are no modes, and Ctrl+Z undoes anything,
 sending included. HTML mail is laid out for the terminal with its pictures,
-calendar invitations say what and when, and OpenPGP is built in. With no
-accounts set up it opens a demo mailbox to try it on.
+calendar invitations say what and when, and OpenPGP and a spellchecker are
+built in. With no accounts set up it opens a demo mailbox to try it on.
 
 <table>
 <tr>
@@ -255,16 +255,16 @@ Every setting is optional, and flags win over the file.
 tuimail opens the way you left it. A theme picked with **F2** or the
 palette, an icon set (**F3**), a colour depth (**F4**), threads (**Ctrl+T**),
 the full header (**Ctrl+B**), the folders shown or hidden (**Ctrl+O**),
-text or HTML for the mail you read (**Ctrl+V**) and write (**Ctrl+K**), and
-the panes' sizes, dragged with the mouse, are written into the config file
+text or HTML for the mail you read (**Ctrl+V**) and write (**Ctrl+K**),
+spelling checked or not, and the panes' sizes, dragged with the mouse, are written into the config file
 as soon as you choose them. Only those lines change; the rest of the
 file, comments and accounts included, stays as it was. A flag given for one
 run (`--theme mono`) isn't written, nor is the colour depth found out from
 your terminal, and `--no-config` writes nothing. See
 [`examples/config.toml`](examples/config.toml) for all of them: theme, icons,
 colour depth, threaded view, where replies go (above or below the quote),
-HTML and pictures, Autocrypt, notifications, a signature per address, and
-new keys for any action. If something in the file is wrong, tuimail says
+HTML and pictures, Autocrypt, notifications, spelling and its languages, a
+signature per address, and new keys for any action. If something in the file is wrong, tuimail says
 what and starts anyway. `man tuimail` (from `doc/tuimail.1`) has the short
 version of all of this.
 
@@ -318,6 +318,7 @@ bindings.
 - **Ctrl+T** flat or threaded · **Ctrl+O** shows or hides the folders · **Ctrl+Q** quits
 - **F5** checks for new mail
 - **F2** next theme · **F3** icon set · **F4** colour depth
+- **F7** next misspelt word, while writing
 - **Shift+↑ ↓** picks several · **Ctrl+A** picks them all
 
 In threaded view, actions apply to the whole conversation. Actions without
@@ -356,6 +357,42 @@ account and swaps its signature in.
   themselves while you type) · **Esc** closes and keeps the draft.
 - **Ctrl+L** encrypts with PGP; see [PGP](#pgp).
 - Recipients complete from people you've written to or heard from.
+- **F7** goes to the next misspelt word; see [Spelling](#spelling).
+
+### Spelling
+
+Misspelt words in the subject and the text are underlined as you write, once
+you've left them. **F7** goes to the next one and opens a list under it: what
+you may have meant, **Add to dictionary**, and **Ignore in this message**.
+**↑ ↓** and **Enter** choose, **F7** again goes on to the next, and **Esc**
+closes the list. Clicking an underlined word opens it too, and **Ctrl+Z** in
+the text takes a correction back. It never holds up sending.
+
+Only your own words are checked: not quotes, a forwarded message, your
+signature, code, links, addresses, file names, words with numbers in them,
+ALL CAPS, or the names of people you write to.
+
+It's all done inside tuimail, with nothing to install and nothing sent
+anywhere. British and American English are built in, each strict about its
+own spelling (*organise* or *organize*), and your system's language picks one
+(`LANG`). To choose yourself, or to add a language, set `languages` in the
+config:
+
+```toml
+languages = ["en_GB", "es_ES"]
+```
+
+With several, a word is right if any of them has it. Any name but `en_GB` and
+`en_US` is a Hunspell dictionary, the kind LibreOffice and Firefox use: put
+its two files, `es_ES.aff` and `es_ES.dic`, in
+`~/.config/tuimail/dictionaries`. On Linux the ones installed in
+`/usr/share/hunspell` are found as well. If your system is set to a language
+there's no dictionary for, nothing is marked until you add one.
+
+Words you add are kept in `words.txt` in tuimail's data folder
+(`~/Library/Application Support/tuimail` or `~/.local/share/tuimail`), one to
+a line; take a line out to have the word marked again. **Ctrl+K › Check
+spelling as you write** turns it all off or on (`spelling` in the config).
 
 ### Search
 
@@ -411,3 +448,8 @@ scripts/release.sh                         # tag the version, push the tag, publ
 Dual-licensed under either of [MIT](LICENSE-MIT) or
 [Apache 2.0](LICENSE-APACHE), at your option. Unless you say otherwise, any
 contribution you make is under both, with no other terms.
+
+The English dictionaries come from SCOWL, under
+[its own licence](assets/dictionaries/LICENSE-SCOWL). Spelling is checked by
+[spellbook](https://github.com/helix-editor/spellbook), unchanged, whose
+source is there under the Mozilla Public License 2.0.
