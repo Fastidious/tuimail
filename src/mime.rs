@@ -17,6 +17,8 @@ pub struct Header {
     pub cc: Vec<Addr>,
     pub bcc: Vec<Addr>,
     pub subject: String,
+    /// Where replies are asked to go, if it says.
+    pub reply_to: Vec<Addr>,
     pub date: Option<DateTime<Local>>,
     pub message_id: String,
     pub in_reply_to: String,
@@ -45,6 +47,7 @@ pub fn parse_header(raw: &[u8]) -> Header {
         from: addrs(msg.from()).into_iter().next(),
         to: addrs(msg.to()),
         cc: addrs(msg.cc()),
+        reply_to: addrs(msg.reply_to()),
         bcc: addrs(msg.bcc()),
         subject: msg.subject().unwrap_or("").trim().to_string(),
         date,

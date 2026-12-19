@@ -62,6 +62,8 @@ pub struct Fix {
 pub struct Compose {
     pub kind: Kind,
     pub account: usize,
+    /// The address of the account's to send from; "" is its own.
+    pub from: String,
     pub to: LineInput,
     pub cc: LineInput,
     pub bcc: LineInput,
@@ -136,6 +138,7 @@ impl Compose {
         Compose {
             kind,
             account,
+            from: String::new(),
             to: LineInput::default(),
             cc: LineInput::default(),
             bcc: LineInput::default(),
@@ -172,15 +175,30 @@ impl Compose {
 
     pub fn reply(st: &Store, id: usize, all: bool, signature: &str, top: bool) -> Self {
         let m = &st.messages[id];
-        let me = st.accounts[m.account].address.as_str();
         let mut c = Compose::blank(m.account, if all { Kind::ReplyAll } else { Kind::Reply }, signature);
-        let not_me = |a: &&Addr| a.addr != me;
-        let mut to: Vec<Addr> = if m.from.addr == me { m.to.clone() } else { vec![m.from.clone()] };
+        c.from = st.answers_as(id);
+        let mine = st.accounts[m.account].is_me(&m.from.addr);
+        let to_me = || m.to.iter().chain(&m.cc).any(|a| st.is_me(&a.addr));
+        // Where it asks to be answered. Your own mail goes to the people it
+        // went to, unless it came to you as well: a form on your site sends
+        // as you, and says in Reply-To who filled it in.
+        let mut to = if !m.reply_to.is_empty() && (!mine || to_me()) {
+            m.reply_to.clone()
+        } else if mine {
+            m.to.clone()
+        } else {
+            vec![m.from.clone()]
+        };
         let mut cc = Vec::new();
         if all {
-            to.extend(m.to.iter().filter(not_me).filter(|a| a.addr != m.from.addr).cloned());
-            cc.extend(m.cc.iter().filter(not_me).cloned());
+            let others = |l: &[Addr]| l.iter().filter(|a| !st.is_me(&a.addr)).cloned().collect::<Vec<_>>();
+            to.extend(others(&m.to));
+            cc = others(&m.cc);
         }
+        // Each person once.
+        let mut seen = HashSet::new();
+        to.retain(|a| seen.insert(a.addr.to_lowercase()));
+        cc.retain(|a| seen.insert(a.addr.to_lowercase()));
         c.to.set(&list(&to));
         c.cc.set(&list(&cc));
         c.subject.set(&prefixed("Re:", &m.subject));
@@ -208,6 +226,7 @@ impl Compose {
     pub fn forward(st: &Store, id: usize, signature: &str) -> Self {
         let m = &st.messages[id];
         let mut c = Compose::blank(m.account, Kind::Forward, signature);
+        c.from = st.answers_as(id);
         c.subject.set(&prefixed("Fwd:", &m.subject));
         let header = format!(
             "---------- Forwarded message ----------\nFrom: {}\nDate: {}\nSubject: {}\nTo: {}\n\n{}",
@@ -226,6 +245,7 @@ impl Compose {
     pub fn from_draft(st: &Store, id: usize) -> Self {
         let m = &st.messages[id];
         let mut c = Compose::blank(m.account, Kind::Draft, "");
+        c.from = m.from.addr.clone();
         c.to.set(&list(&m.to));
         c.cc.set(&list(&m.cc));
         c.bcc.set(&list(&m.bcc));
@@ -431,7 +451,7 @@ impl Compose {
         let mut m = Message::blank(id, self.account, folder, Local::now());
         m.thread = self.thread.unwrap_or_else(|| st.next_thread());
         m.parent = self.reply_to;
-        m.from = Addr::new(&acct.from_name, &acct.address);
+        m.from = acct.from(&self.from);
         m.mine = true;
         m.to = to;
         m.cc = cc;
@@ -452,9 +472,15 @@ impl Compose {
         m
     }
 
-    /// Switch the sending account, swapping its signature in.
-    pub fn set_account(&mut self, account: usize, signature: &str) {
-        if account == self.account {
+    /// The address it's sent from.
+    pub fn address(&self, st: &Store) -> String {
+        st.accounts[self.account].from(&self.from).addr
+    }
+
+    /// Switch the account and the address of its to send from, swapping the
+    /// signature in.
+    pub fn set_from(&mut self, account: usize, from: &str, signature: &str) {
+        if account == self.account && from == self.from {
             return;
         }
         let text = self.body.text();
@@ -466,6 +492,7 @@ impl Compose {
             self.body = TextArea::new(&format!("{text}{new}"));
         }
         self.account = account;
+        self.from = from.to_string();
         self.signature = signature.to_string();
         self.touched();
     }
@@ -712,6 +739,70 @@ mod tests {
     }
 
     #[test]
+    fn replies_go_where_they_are_asked_for() {
+        let mut st = Store::demo();
+        let id = st.messages.iter().position(|m| m.subject == "Q1 plan — draft v3").unwrap();
+        let from = st.messages[id].from.clone();
+        let me = st.accounts[st.messages[id].account].address.clone();
+        let to = |st: &Store, all| Compose::reply(st, id, all, "", true).recipients();
+        assert_eq!(to(&st, false).0, vec![from.clone()]);
+        // Asked for elsewhere: there, and not to the sender as well.
+        st.messages[id].reply_to = vec![Addr::new("Planning", "plan@harbourworks.example")];
+        assert_eq!(to(&st, false).0, st.messages[id].reply_to);
+        let all = to(&st, true);
+        assert!(all.0[0].addr == "plan@harbourworks.example" && all.0.len() > 1, "{all:?}");
+        assert!(all.0.iter().chain(&all.1).all(|a| a.addr != from.addr && a.addr != me), "{all:?}");
+        // A list that asks for replies to itself gets one copy.
+        st.messages[id].to.push(Addr::new("", "Plan@harbourworks.example"));
+        let all = to(&st, true);
+        let copies = all.0.iter().chain(&all.1).filter(|a| a.addr.eq_ignore_ascii_case("plan@harbourworks.example"));
+        assert_eq!(copies.count(), 1);
+        // A form on your own site: from you, to you, for whoever filled it in.
+        st.messages[id].from = Addr::new("", &me);
+        st.messages[id].to = vec![Addr::new("", &me)];
+        assert_eq!(to(&st, false).0[0].addr, "plan@harbourworks.example");
+        // What you sent others goes to them again, whatever it asked for.
+        st.messages[id].to = vec![from.clone()];
+        st.messages[id].cc.clear();
+        assert_eq!(to(&st, false).0, vec![from.clone()]);
+        assert_eq!(to(&st, true).0, vec![from], "once each");
+    }
+
+    #[test]
+    fn an_alias_answers_for_itself() {
+        let mut st = Store::demo();
+        let id = st.messages.iter().position(|m| m.subject == "Q1 plan — draft v3").unwrap();
+        let acct = st.messages[id].account;
+        let me = st.accounts[acct].address.clone();
+        let sigs =
+            std::collections::HashMap::from([("Ops@harbourworks.example".to_string(), "The ops desk".to_string())]);
+        st.accounts[acct].from_name = "Sam".into();
+        st.accounts[acct].aliases = crate::data::aliases(
+            &[Addr::new("", "ops@harbourworks.example"), Addr::new("Samuel", "sam@harbourworks.example")],
+            &sigs,
+        );
+        assert_eq!(st.answers_as(id), me, "it came to the account's own");
+        for a in st.messages[id].to.iter_mut().filter(|a| a.addr == me) {
+            a.addr = "OPS@harbourworks.example".into();
+        }
+        st.messages[id].cc.push(Addr::new("", "sam@harbourworks.example"));
+        let c = Compose::reply(&st, id, true, "", true);
+        let (to, cc, ..) = c.recipients();
+        assert!(to.iter().chain(&cc).all(|a| !st.is_me(&a.addr)), "none of yours: {to:?} {cc:?}");
+        let sent = c.to_message(&st, 999, Role::Drafts);
+        assert_eq!(sent.from.full(), "Sam <ops@harbourworks.example>");
+        assert_eq!(st.accounts[acct].signature_of(&c.from), "The ops desk");
+        assert_eq!(st.accounts[acct].from("sam@harbourworks.example").name, "Samuel");
+        assert_eq!(st.accounts[acct].signature_of("sam@harbourworks.example"), st.accounts[acct].signature);
+        // A draft opens as it was left; once the alias is gone, as the account.
+        st.messages.push(sent);
+        let draft = st.messages.len() - 1;
+        assert_eq!(Compose::from_draft(&st, draft).address(&st), "ops@harbourworks.example");
+        st.accounts[acct].aliases.clear();
+        assert_eq!(Compose::from_draft(&st, draft).address(&st), me);
+    }
+
+    #[test]
     fn suggestions_and_accept() {
         let st = Store::demo();
         let contacts = st.contacts();
@@ -755,7 +846,7 @@ mod tests {
     #[test]
     fn signature_follows_account() {
         let mut c = Compose::new(2, "Harbourworks · Operations");
-        c.set_account(3, "Studio — type & identity");
+        c.set_from(3, "", "Studio — type & identity");
         assert!(c.body.text().contains("Studio — type & identity"));
         assert!(!c.body.text().contains("Harbourworks"));
     }

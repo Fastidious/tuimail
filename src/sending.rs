@@ -160,7 +160,7 @@ impl App {
             }
         }
         let account = c.account;
-        let address = self.store.accounts[account].address.clone();
+        let address = c.address(&self.store);
         if c.message_id.is_empty() {
             c.message_id = mime::new_message_id(&address);
         }
@@ -182,7 +182,6 @@ impl App {
                 date: msg.date,
                 attachments: files,
             },
-            account,
             encrypt,
             sign,
             false,
@@ -203,7 +202,7 @@ impl App {
         let delay = self.settings.send_delay.as_secs() as i64;
         let item = Item {
             id: mime::token(),
-            account: address.clone(),
+            account: self.store.accounts[account].address.clone(),
             sender: address,
             rcpts: recipients(&msg),
             message_id: msg.message_id.clone(),

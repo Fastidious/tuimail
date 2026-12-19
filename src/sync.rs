@@ -17,7 +17,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::account::{Account, Login};
 use crate::cache::{Cache, FolderRow, MessageRow, Wanted, role_name};
-use crate::data::Role;
+use crate::data::{Addr, Role};
 use crate::flowed::Flow;
 use crate::mend::Mended;
 use crate::mime;
@@ -150,6 +150,10 @@ pub enum Event {
     List {
         key: i64,
         list: String,
+    },
+    /// Where messages want replies, found after their rows were made.
+    ReplyTo {
+        found: Vec<(i64, Vec<Addr>)>,
     },
     /// Someone's Autocrypt header, in mail that just arrived.
     Autocrypt {
@@ -577,7 +581,7 @@ fn gmail_role(labels: &[String], flags: &[String]) -> &'static str {
     }
 }
 
-const HEADERS: &str = "BODY.PEEK[HEADER.FIELDS (FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES AUTOCRYPT \
+const HEADERS: &str = "BODY.PEEK[HEADER.FIELDS (FROM REPLY-TO TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES AUTOCRYPT \
                        LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)]";
 /// For rows kept from before List-Unsubscribe was fetched with the rest.
 const LIST_HEADERS: &str = "BODY.PEEK[HEADER.FIELDS (LIST-UNSUBSCRIBE LIST-UNSUBSCRIBE-POST)]";
@@ -875,6 +879,8 @@ struct Worker {
     synced_once: bool,
     last_full: Instant,
     backfill_done: bool,
+    /// Every message's Reply-To is known.
+    reply_to_done: bool,
     /// Where the look at older cached text for format=flowed has got to;
     /// None once it's done.
     rewrap_from: Option<i64>,
@@ -911,6 +917,7 @@ impl Worker {
             synced_once: false,
             last_full: Instant::now(),
             backfill_done: false,
+            reply_to_done: false,
             rewrap_from: Some(0),
             refresh: false,
             relist: false,
@@ -1029,6 +1036,9 @@ impl Worker {
             if let Some(path) = self.dirty.pop() {
                 self.dirty.retain(|p| *p != path);
                 self.sync_folder(&mut s, &path).await?;
+                continue;
+            }
+            if !self.reply_to_done && self.learn_reply_to(&mut s).await? {
                 continue;
             }
             if !self.backfill_done && self.backfill(&mut s).await? {
@@ -1374,6 +1384,7 @@ impl Worker {
             preview: String::new(),
             has_body: false,
             list: Some(list),
+            reply_to: Some(h.reply_to),
         })
     }
 
@@ -1694,6 +1705,43 @@ impl Worker {
             return Err(Fail::No("the server didn't send them".into()));
         };
         Ok(String::from_utf8_lossy(raw).into_owned())
+    }
+
+    /// Ask where mail kept from before Reply-To was fetched wants its
+    /// replies, a batch at a time. False when it's all known.
+    async fn learn_reply_to(&mut self, s: &mut Session) -> Result<bool, Fail> {
+        let unknown = self.cache.unknown_reply_to(&self.me(), 500)?;
+        if unknown.is_empty() {
+            self.reply_to_done = true;
+            return Ok(false);
+        }
+        let mut boxes: HashMap<String, HashMap<u32, i64>> = HashMap::new();
+        for (id, mailbox, uid) in unknown {
+            boxes.entry(mailbox).or_default().insert(uid, id);
+        }
+        for (mailbox, mut ids) in boxes {
+            self.ensure(s, &mailbox).await?;
+            let uids: Vec<u32> = ids.keys().copied().collect();
+            let query = "(UID BODY.PEEK[HEADER.FIELDS (REPLY-TO)])";
+            let fetched: Vec<Fetch> = s.uid_fetch(uid_set(&uids), query).await?.try_collect().await?;
+            let mut known: Vec<(i64, Vec<Addr>)> = Vec::new();
+            for f in &fetched {
+                let Some(id) = f.uid.and_then(|u| ids.remove(&u)) else { continue };
+                known.push((id, f.header().map(|h| mime::parse_header(h).reply_to).unwrap_or_default()));
+            }
+            if !ids.is_empty() {
+                // A connection that closes reads as a short answer: ask
+                // which, before taking the rest to be gone.
+                s.noop().await?;
+                known.extend(ids.into_values().map(|id| (id, Vec::new())));
+            }
+            self.cache.transaction(|c| known.iter().try_for_each(|(id, to)| c.set_reply_to(*id, to)))?;
+            known.retain(|(_, to)| !to.is_empty());
+            if !known.is_empty() {
+                self.emit(Event::ReplyTo { found: known });
+            }
+        }
+        Ok(true)
     }
 
     /// Fetch one batch of the last year's bodies. False when done.
@@ -2362,6 +2410,7 @@ mod tests {
             labels: vec!["\\Inbox".into()],
             parts: vec![part.clone()],
             list: Some(String::new()),
+            reply_to: Some(Vec::new()),
             ..Default::default()
         };
         let keys = (1..=n).map(|uid| cache.put(&row(uid)).unwrap()).collect();
@@ -2416,6 +2465,9 @@ mod tests {
             let mut end = w.run_ops(&mut s).await;
             if end.is_ok() && std::mem::take(&mut w.refresh) {
                 end = w.sync_all(&mut s, false).await;
+            }
+            while end.is_ok() && !w.reply_to_done {
+                end = w.learn_reply_to(&mut s).await.map(|_| ());
             }
             drop(s);
             (srv.await.unwrap(), end)
@@ -2560,6 +2612,35 @@ mod tests {
         assert_eq!(refresh(&["Travel"], false), (None, false));
         assert_eq!(refresh(&["Travel"], true), (None, false), "still known");
         assert_eq!(refresh(&[], true), (names(&[]), true));
+    }
+
+    #[test]
+    fn mail_from_before_is_asked_where_replies_go() {
+        let (mut w, _ops, events, _) = gmail_worker(1);
+        let old = |uid| MessageRow { account: "me@gmail.com".into(), mailbox: "All".into(), uid, ..Default::default() };
+        let keys: Vec<i64> = (7..=9).map(|u| w.cache.put(&old(u)).unwrap()).collect();
+        // The connection goes before it has all come: nothing is taken to
+        // be without one.
+        let (_, end) = against(&mut w, |c| if c.starts_with("UID FETCH") { Say::Bye } else { Say::Ok(String::new()) });
+        assert!(matches!(end, Err(Fail::Net(_))));
+        assert_eq!(w.cache.unknown_reply_to("me@gmail.com", 10).unwrap().len(), 3);
+        // One asks, one doesn't, and one is gone.
+        let (got, end) = against(&mut w, |c| {
+            let one = |uid: u32, h: &str| {
+                format!("* {uid} FETCH (UID {uid} BODY[HEADER.FIELDS (REPLY-TO)] {{{}}}\r\n{h})\r\n", h.len())
+            };
+            let asks = "Reply-To: The list <list@example.org>,\r\n ann@example.org\r\n\r\n";
+            Say::Ok(if c.starts_with("UID FETCH") { one(7, asks) + &one(8, "\r\n") } else { String::new() })
+        });
+        end.unwrap();
+        assert_eq!(got.iter().filter(|c| c.starts_with("UID FETCH 7:9 ")).count(), 1, "{got:?}");
+        assert!(w.reply_to_done && w.cache.unknown_reply_to("me@gmail.com", 10).unwrap().is_empty());
+        let told: Vec<_> = events
+            .try_iter()
+            .filter_map(|e| if let Event::ReplyTo { found } = e { Some(found) } else { None })
+            .collect();
+        let to = vec![Addr::new("The list", "list@example.org"), Addr::new("", "ann@example.org")];
+        assert_eq!(told, vec![vec![(keys[0], to)]]);
     }
 
     #[test]

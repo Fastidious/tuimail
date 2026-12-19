@@ -84,6 +84,7 @@ spelling = true
 # name = "Work"
 # from_name = "Your Name"             # how people see you in the From line
 # address = "you@example.com"
+# aliases = ["sales@example.com", "Ann Other <ann@example.com>"]   # more addresses to send from
 # provider = "imap"                   # gmail, icloud, outlook or imap; guessed from the address
 # imap = "imap.example.com"
 # smtp = "smtp.example.com:587"       # guessed from imap when left out; 465 if no port
@@ -101,7 +102,8 @@ spelling = true
 # address = "you@outlook.com"         # Outlook.com signs in with Microsoft in the browser
 # client_id = "…"                     # your own app registration, instead of Thunderbird's
 
-# One signature per sending address. Written in Markdown like the rest of
+# One signature per sending address, aliases included (an alias without one
+# uses its account's). Written in Markdown like the rest of
 # your message.
 [signatures]
 "you@studio.example" = "Studio — type & identity"

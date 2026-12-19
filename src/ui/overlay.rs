@@ -279,7 +279,8 @@ fn account(
     (r, cursor)
 }
 
-/// An account's name, how you appear, and its signature.
+/// An account's name and aliases, then the name and signature of the address
+/// picked: its own, or an alias.
 fn account_settings(
     buf: &mut Buffer,
     area: Rect,
@@ -288,50 +289,71 @@ fn account_settings(
     p: &Palette,
     g: &Glyphs,
 ) -> (Rect, Option<Position>) {
-    let r = window(area, 72, 15);
+    use crate::accounts::{ADDRESS, ALIASES, FROM_NAME, NAME, SIGNATURE};
+    let r = window(area, 72, 17);
     let bg = surface(p);
     frame(buf, r, p, g, &format!("Account settings · {address}"), bg);
     let mut cursor = None;
-    let y0 = r.y + 2;
-    for (i, (label, input, hint)) in [
-        ("Name", &f.name, "shown in the folders, e.g. Work"),
-        ("Your name", &f.from_name, "how people see you in From"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let pos = form_field(buf, r, y0 + i as u16 * 2, label, input, hint, None, f.field == i, p, g);
-        if f.field == i {
+    let foot = r.bottom().saturating_sub(2);
+    // A blank row between, where there's room for it.
+    let gap = if r.height < 19 { 1 } else { 2 };
+    let y = |field: usize| r.y + 2 + field as u16 * gap;
+    let (account_name, unsigned) = (f.senders[0].from_name.text(), f.senders[0].signature.text().is_empty());
+    let (at, count) = (f.at, f.senders.len());
+    let who = &mut f.senders[at];
+    let alias = at > 0;
+    let as_account = format!("{account_name}, like the account");
+    let from_hint =
+        if alias && !account_name.trim().is_empty() { as_account.as_str() } else { "how people see you in From" };
+    for (field, label, input, hint) in [
+        (NAME, "Name", &f.name, "shown in the folders, e.g. Work"),
+        (ALIASES, "Aliases", &f.aliases, "your other addresses here, commas between"),
+        (FROM_NAME, "Your name", &who.from_name, from_hint),
+    ] {
+        let pos = form_field(buf, r, y(field), label, input, hint, None, f.field == field, p, g);
+        if f.field == field {
             cursor = Some(pos);
         }
     }
+    // Whose name and signature these are.
+    let picking = f.field == ADDRESS;
+    if picking {
+        paint::put(buf, r, r.x + 1, y(ADDRESS), g.bar, fg(p.accent));
+    }
+    paint::put(buf, r, r.x + 3, y(ADDRESS), "Address", if picking { bold(p.accent) } else { fg(p.dim) });
+    let which = if count > 1 { format!("← → {} of {count}", at + 1) } else { String::new() };
+    let room = r.width.saturating_sub(22 + fmt::width(&which) as u16);
+    let style = if picking { bold(p.strong) } else { fg(p.fg) };
+    paint::put_fit(buf, r, r.x + 18, y(ADDRESS), &who.address, room, style);
+    paint::put_right(buf, r, r.right().saturating_sub(3), y(ADDRESS), &which, italic(p.faint));
     // The signature: a few lines of Markdown, as compose writes it.
-    let sy = y0 + 4;
-    let focused = f.field == 2;
+    let sy = y(SIGNATURE);
+    let focused = f.field == SIGNATURE;
     if focused {
         paint::put(buf, r, r.x + 1, sy, g.bar, fg(p.accent));
     }
     paint::put(buf, r, r.x + 3, sy, "Signature", if focused { bold(p.accent) } else { fg(p.dim) });
-    let box_r = Rect::new(r.x + 16, sy, r.width.saturating_sub(20), 5);
+    let rows = foot.saturating_sub(sy + 1).clamp(1, 5);
+    let box_r = Rect::new(r.x + 16, sy, r.width.saturating_sub(20), rows);
     paint::fill(buf, box_r, paint::lerp(bg, p.strong, 0.04));
-    f.signature.width = box_r.width as usize;
-    f.signature.height = box_r.height as usize;
+    who.signature.width = box_r.width as usize;
+    who.signature.height = box_r.height as usize;
     if focused {
-        f.signature.ensure_visible();
+        who.signature.ensure_visible();
     }
-    let segs = f.signature.segs();
-    if f.signature.text().is_empty() && !focused {
-        paint::put(buf, r, box_r.x, box_r.y, "none", italic(p.faint));
+    let segs = who.signature.segs();
+    if who.signature.text().is_empty() && !focused {
+        let none = if alias && !who.unsigned && !unsigned { "the account's" } else { "none" };
+        paint::put(buf, r, box_r.x, box_r.y, none, italic(p.faint));
     }
-    for (i, s) in segs.iter().skip(f.signature.scroll).take(box_r.height as usize).enumerate() {
-        paint::put(buf, box_r, box_r.x, box_r.y + i as u16, &f.signature.seg_text(*s), fg(p.fg));
+    for (i, s) in segs.iter().skip(who.signature.scroll).take(box_r.height as usize).enumerate() {
+        paint::put(buf, box_r, box_r.x, box_r.y + i as u16, &who.signature.seg_text(*s), fg(p.fg));
     }
     if focused {
-        let (v, x) = f.signature.cursor_visual();
-        let vy = v.saturating_sub(f.signature.scroll) as u16;
+        let (v, x) = who.signature.cursor_visual();
+        let vy = v.saturating_sub(who.signature.scroll) as u16;
         cursor = Some(Position::new(box_r.x + x as u16, box_r.y + vy.min(box_r.height - 1)));
     }
-    let foot = r.bottom().saturating_sub(2);
     paint::hline(buf, r, r.x + 1, foot - 1, r.width - 2, g.rule, fg(p.rule));
     match &f.error {
         Some(e) => {
@@ -346,6 +368,21 @@ fn account_settings(
         }
     }
     (r, cursor)
+}
+
+/// The name, what it is and the version.
+fn about(buf: &mut Buffer, area: Rect, p: &Palette, g: &Glyphs) -> Rect {
+    let what = concat!(env!("CARGO_PKG_DESCRIPTION"), ".");
+    let version = format!("Version {}", crate::version());
+    let w = fmt::width(what).max(fmt::width(&version)) as u16 + 6;
+    let r = window(area, w, 3);
+    frame(buf, r, p, g, "About", surface(p));
+    let inner = r.width.saturating_sub(6);
+    sidebar::brand(buf, r, r.x + 3, r.y + 2, p, g);
+    paint::put_fit(buf, r, r.x + 3, r.y + 3, what, inner, fg(p.fg));
+    paint::put_fit(buf, r, r.x + 3, r.y + 4, &version, inner, fg(p.dim));
+    paint::put_right(buf, r, r.right().saturating_sub(3), r.bottom() - 1, " any key closes ", italic(p.faint));
+    r
 }
 
 /// Your PGP keys and everyone else's.
@@ -370,21 +407,6 @@ fn key_list(
         if i == k.sel {
             paint_sel(buf, line, p, g, true, bg);
         }
-/// The name, what it is and the version.
-fn about(buf: &mut Buffer, area: Rect, p: &Palette, g: &Glyphs) -> Rect {
-    let what = concat!(env!("CARGO_PKG_DESCRIPTION"), ".");
-    let version = format!("Version {}", crate::version());
-    let w = fmt::width(what).max(fmt::width(&version)) as u16 + 6;
-    let r = window(area, w, 3);
-    frame(buf, r, p, g, "About", surface(p));
-    let inner = r.width.saturating_sub(6);
-    sidebar::brand(buf, r, r.x + 3, r.y + 2, p, g);
-    paint::put_fit(buf, r, r.x + 3, r.y + 3, what, inner, fg(p.fg));
-    paint::put_fit(buf, r, r.x + 3, r.y + 4, &version, inner, fg(p.dim));
-    paint::put_right(buf, r, r.right().saturating_sub(3), r.bottom() - 1, " any key closes ", italic(p.faint));
-    r
-}
-
         let mark = if row.mine.is_some() { g.lock } else { g.seal };
         let x = paint::put(buf, r, r.x + 3, y, mark, fg(if row.mine.is_some() { p.accent } else { p.dim }));
         paint::put_fit(buf, r, x + 1, y, &row.who, inner.saturating_sub(24), bold(p.strong));

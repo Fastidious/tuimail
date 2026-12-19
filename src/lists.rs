@@ -111,6 +111,8 @@ impl App {
         let acct = self.store.messages[id].account;
         // No signature and no HTML: it's read by a machine.
         let mut c = Compose::new(acct, "");
+        // From the address that's on the list.
+        c.from = self.store.answers_as(id);
         c.html = false;
         c.to.set(&crate::html::url_decode(to).replace(',', ", "));
         let clean = |v: &str| -> String {

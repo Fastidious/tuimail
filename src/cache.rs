@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS messages (
     body        TEXT,
     html        TEXT,
     list        TEXT,
+    reply_to    TEXT,
     UNIQUE (account, mailbox, uid)
 );
 CREATE INDEX IF NOT EXISTS messages_by_date ON messages (account, has_body, date);
@@ -152,6 +153,9 @@ pub struct MessageRow {
     /// List-Unsubscribe as kept (see `data::Unsubscribe`); None if this
     /// row is from before it was fetched.
     pub list: Option<String>,
+    /// Where it asks for replies, if it says; None if this row is from
+    /// before that was fetched.
+    pub reply_to: Option<Vec<Addr>>,
 }
 
 impl MessageRow {
@@ -305,11 +309,19 @@ impl Cache {
         }
         conn.execute_batch(SCHEMA)?;
         // Added later: kept rows start without it (NULL: not known yet).
-        let has_list: bool =
-            conn.query_row("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'list'", [], |r| r.get(0))?;
-        if !has_list {
-            conn.execute_batch("ALTER TABLE messages ADD COLUMN list TEXT")?;
+        for column in ["list", "reply_to"] {
+            let has: bool =
+                conn.query_row("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = ?1", [column], |r| {
+                    r.get(0)
+                })?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE messages ADD COLUMN {column} TEXT"))?;
+            }
         }
+        // Finds the rows still to ask about; empty once they're all known.
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS messages_reply_to_unknown ON messages (account, date) WHERE reply_to IS NULL",
+        )?;
         Ok(Cache { conn })
     }
 
@@ -407,11 +419,13 @@ impl Cache {
     pub fn put(&self, m: &MessageRow) -> rusqlite::Result<i64> {
         let id: i64 = self.conn.query_row(
             "INSERT INTO messages (account, mailbox, uid, gm_msgid, role, message_id, in_reply_to, refs, sender,
-                                   recipients, copies, subject, date, size, flags, labels, parts, preview, list)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                                   recipients, copies, subject, date, size, flags, labels, parts, preview, list,
+                                   reply_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
              ON CONFLICT (account, mailbox, uid) DO UPDATE SET
                 gm_msgid = excluded.gm_msgid, role = excluded.role, flags = excluded.flags, labels = excluded.labels,
-                list = COALESCE(excluded.list, messages.list)
+                list = COALESCE(excluded.list, messages.list),
+                reply_to = COALESCE(excluded.reply_to, messages.reply_to)
              RETURNING id",
             params![
                 m.account,
@@ -433,6 +447,7 @@ impl Cache {
                 join_parts(&m.parts),
                 m.preview,
                 m.list,
+                m.reply_to.as_deref().map(join_addrs),
             ],
             |r| r.get(0),
         )?;
@@ -471,11 +486,12 @@ impl Cache {
             preview: r.get(18)?,
             has_body: r.get(19)?,
             list: r.get(20)?,
+            reply_to: r.get::<_, Option<String>>(21)?.map(|s| split_addrs(&s)),
         })
     }
 
     const COLUMNS: &'static str = "id, account, mailbox, uid, gm_msgid, role, message_id, in_reply_to, refs, sender,
-        recipients, copies, subject, date, size, flags, labels, parts, preview, has_body, list";
+        recipients, copies, subject, date, size, flags, labels, parts, preview, has_body, list, reply_to";
 
     /// Every message of an account, oldest first.
     pub fn messages(&self, account: &str) -> rusqlite::Result<Vec<MessageRow>> {
@@ -679,6 +695,22 @@ impl Cache {
         Ok(())
     }
 
+    /// Messages we haven't asked where they want replies, newest first: id,
+    /// mailbox and UID.
+    pub fn unknown_reply_to(&self, account: &str, limit: usize) -> rusqlite::Result<Vec<(i64, String, u32)>> {
+        let mut st = self.conn.prepare(
+            "SELECT id, mailbox, uid FROM messages
+             WHERE account = ?1 AND reply_to IS NULL ORDER BY date DESC LIMIT ?2",
+        )?;
+        let rows = st.query_map(params![account, limit as i64], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect()
+    }
+
+    pub fn set_reply_to(&self, id: i64, to: &[Addr]) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE messages SET reply_to = ?2 WHERE id = ?1", params![id, join_addrs(to)])?;
+        Ok(())
+    }
+
     pub fn set_body(&self, id: i64, body: &str, html: Option<&str>, preview: &str) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE messages SET body = ?2, html = ?3, preview = ?4, has_body = 1 WHERE id = ?1",
@@ -788,6 +820,29 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn older_caches_learn_where_replies_go() {
+        let dir = std::env::temp_dir().join(format!("tuimail-cache-reply-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mail.sqlite");
+        let c = Cache::open(&path).unwrap();
+        let old = c.put(&row(1, "from before")).unwrap();
+        c.conn
+            .execute_batch("DROP INDEX messages_reply_to_unknown; ALTER TABLE messages DROP COLUMN reply_to")
+            .unwrap();
+        drop(c);
+        let c = Cache::open(&path).unwrap();
+        let to = vec![Addr { name: "List".into(), addr: "list@example.org".into() }];
+        c.put(&MessageRow { reply_to: Some(to.clone()), ..row(2, "new") }).unwrap();
+        assert_eq!(c.unknown_reply_to("me@example.org", 10).unwrap(), vec![(old, "INBOX".to_string(), 1)]);
+        c.set_reply_to(old, &[]).unwrap();
+        assert!(c.unknown_reply_to("me@example.org", 10).unwrap().is_empty());
+        // Seeing a message again doesn't forget it.
+        let id = c.put(&row(2, "new")).unwrap();
+        assert_eq!(c.message(id).unwrap().unwrap().reply_to, Some(to));
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     fn row(uid: u32, subject: &str) -> MessageRow {
         MessageRow {

@@ -41,6 +41,49 @@ pub struct Account {
     pub remote: bool,
     /// Your name in the From line; empty sends the bare address.
     pub from_name: String,
+    /// Other addresses its mail comes to, which you can send from too.
+    pub aliases: Vec<Alias>,
+}
+
+/// Another address of an account's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Alias {
+    /// The address, with a name of its own if it has one.
+    pub addr: Addr,
+    /// Its own signature; None uses the account's.
+    pub signature: Option<String>,
+}
+
+/// An account's aliases, each with its signature if `signatures` has one.
+pub fn aliases(list: &[Addr], signatures: &HashMap<String, String>) -> Vec<Alias> {
+    let sig = |a: &Addr| signatures.iter().find(|(k, _)| k.eq_ignore_ascii_case(&a.addr)).map(|(_, v)| v.clone());
+    list.iter().map(|a| Alias { signature: sig(a), addr: a.clone() }).collect()
+}
+
+impl Account {
+    fn alias(&self, address: &str) -> Option<&Alias> {
+        self.aliases.iter().find(|a| a.addr.addr.eq_ignore_ascii_case(address))
+    }
+
+    /// Whether this is the account's address, or an alias of it.
+    pub fn is_me(&self, address: &str) -> bool {
+        self.address.eq_ignore_ascii_case(address) || self.alias(address).is_some()
+    }
+
+    /// The From line for one of the account's addresses; any other address
+    /// (an alias since removed, or "") gives the account's own.
+    pub fn from(&self, address: &str) -> Addr {
+        match self.alias(address) {
+            Some(a) if !a.addr.name.is_empty() => a.addr.clone(),
+            Some(a) => Addr::new(&self.from_name, &a.addr.addr),
+            None => Addr::new(&self.from_name, &self.address),
+        }
+    }
+
+    /// The signature for one of the account's addresses.
+    pub fn signature_of(&self, address: &str) -> &str {
+        self.alias(address).and_then(|a| a.signature.as_deref()).unwrap_or(&self.signature)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -147,6 +190,8 @@ pub struct Message {
     pub to: Vec<Addr>,
     pub cc: Vec<Addr>,
     pub bcc: Vec<Addr>,
+    /// Where it asks for replies; empty means its sender.
+    pub reply_to: Vec<Addr>,
     pub date: DateTime<Local>,
     pub subject: String,
     pub body: String,
@@ -277,6 +322,7 @@ impl Message {
             deleted: false,
             attachments: Vec::new(),
             list: String::new(),
+            reply_to: Vec::new(),
         }
     }
 
@@ -398,28 +444,50 @@ impl Store {
         self.folders.iter().position(|f| f.account == Some(account) && f.role == role)
     }
 
-    /// Display a recipient list, saying "you" for this account's own address.
+    /// Whether this is an address of yours, in any account.
+    pub fn is_me(&self, address: &str) -> bool {
+        self.accounts.iter().any(|a| a.is_me(address))
+    }
+
+    /// Everything you can send from: each account's address, then its
+    /// aliases.
+    pub fn identities(&self) -> Vec<(usize, String)> {
+        let all = self.accounts.iter().enumerate();
+        all.flat_map(|(i, a)| {
+            std::iter::once(a.address.clone()).chain(a.aliases.iter().map(|x| x.addr.addr.clone())).map(move |s| (i, s))
+        })
+        .collect()
+    }
+
+    /// The address of yours to answer a message from: the one it was sent
+    /// from if it's yours, the one it came to, or the account's own.
+    pub fn answers_as(&self, id: usize) -> String {
+        let m = &self.messages[id];
+        let a = &self.accounts[m.account];
+        let mut seen = std::iter::once(&m.from).chain(&m.to).chain(&m.cc);
+        a.from(seen.find(|x| a.is_me(&x.addr)).map_or("", |x| x.addr.as_str())).addr
+    }
+
+    /// Display a recipient list, saying "you" for this account's addresses.
     pub fn people(&self, account: usize, list: &[Addr]) -> String {
-        let me = self.accounts[account].address.as_str();
+        let me = &self.accounts[account];
         list.iter()
-            .map(|a| if a.addr == me { "you".to_string() } else { a.short().to_string() })
+            .map(|a| if me.is_me(&a.addr) { "you".to_string() } else { a.short().to_string() })
             .collect::<Vec<_>>()
             .join(", ")
     }
 
     pub fn contacts(&self) -> Vec<Contact> {
-        let mine: Vec<&str> = self.accounts.iter().map(|a| a.address.as_str()).collect();
+        let mine: std::collections::HashSet<String> =
+            self.identities().into_iter().map(|(_, a)| a.to_lowercase()).collect();
         let mut map: HashMap<String, Contact> = HashMap::new();
         for m in self.messages.iter().filter(|m| !m.deleted && m.folder != Role::Spam) {
             for a in std::iter::once(&m.from).chain(&m.to).chain(&m.cc) {
-                if mine.contains(&a.addr.as_str()) || a.addr.is_empty() {
+                let key = a.addr.to_lowercase();
+                if key.is_empty() || mine.contains(&key) {
                     continue;
                 }
-                let c = map.entry(a.addr.to_lowercase()).or_insert_with(|| Contact {
-                    addr: a.clone(),
-                    count: 0,
-                    last: m.date,
-                });
+                let c = map.entry(key).or_insert_with(|| Contact { addr: a.clone(), count: 0, last: m.date });
                 c.count += 1;
                 if m.date > c.last {
                     c.last = m.date;
@@ -493,6 +561,7 @@ impl Store {
             signature: sig.to_string(),
             remote: false,
             from_name: String::new(),
+            aliases: Vec::new(),
         };
         let accounts = vec![
             account("iCloud", "you@icloud.example", 205.0, ""),

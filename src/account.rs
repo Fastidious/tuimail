@@ -3,6 +3,8 @@
 
 use serde::Deserialize;
 
+use crate::data::Addr;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Provider {
     Gmail,
@@ -101,6 +103,9 @@ pub struct AccountConfig {
     pub address: String,
     /// Your name, as it shows in the From line of what you send.
     pub from_name: Option<String>,
+    /// Other addresses its mail comes to, to send from as well: "a@b.c",
+    /// or "Name <a@b.c>" to go by another name.
+    pub aliases: Vec<String>,
     pub provider: Option<String>,
     /// "host" or "host:port" for provider = "imap". Port 993 is TLS from the
     /// start; 143 upgrades with STARTTLS. Plain text is never used.
@@ -132,12 +137,28 @@ pub enum Login {
     Bearer(String),
 }
 
+/// An account's other addresses, each once and without its own.
+pub fn parse_aliases<'a>(list: impl Iterator<Item = &'a str>, address: &str) -> Result<Vec<Addr>, String> {
+    let mut out: Vec<Addr> = Vec::new();
+    for a in list.filter_map(Addr::parse) {
+        if !a.looks_valid() {
+            return Err(format!("“{}” isn't an email address, so it can't be an alias of {address}", a.full()));
+        }
+        let same = |x: &str| x.eq_ignore_ascii_case(&a.addr);
+        if !same(address) && !out.iter().any(|x| same(&x.addr)) {
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
 /// An account ready to connect.
 #[derive(Clone, Debug)]
 pub struct Account {
     pub name: String,
     pub address: String,
     pub from_name: String,
+    pub aliases: Vec<Addr>,
     pub provider: Provider,
     pub host: String,
     pub port: u16,
@@ -182,6 +203,7 @@ impl Account {
             name: c.name.clone().unwrap_or_else(|| provider_default_name(provider, &address)),
             username: c.username.clone().unwrap_or_else(|| address.clone()),
             from_name: c.from_name.clone().unwrap_or_default().trim().to_string(),
+            aliases: parse_aliases(c.aliases.iter().map(String::as_str), &address)?,
             address,
             provider,
             host,

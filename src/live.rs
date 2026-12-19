@@ -75,7 +75,7 @@ fn decoded_size(p: &mime::Part) -> u64 {
     if p.encoding == "base64" { p.size as u64 * 3 / 4 } else { p.size as u64 }
 }
 
-pub fn to_message(row: &MessageRow, account: usize, id: usize, address: &str) -> Message {
+pub fn to_message(row: &MessageRow, account: usize, id: usize, me: &data::Account) -> Message {
     let date = Local.timestamp_opt(row.date, 0).single().unwrap_or_else(Local::now);
     let mut m = Message::blank(id, account, role_from(&row.role), date);
     m.thread = id;
@@ -87,8 +87,9 @@ pub fn to_message(row: &MessageRow, account: usize, id: usize, address: &str) ->
     m.from = row.from.clone();
     m.to = row.to.clone();
     m.cc = row.cc.clone();
+    m.reply_to = row.reply_to.clone().unwrap_or_default();
     m.subject = row.subject.clone();
-    m.mine = row.from.addr.eq_ignore_ascii_case(address);
+    m.mine = me.is_me(&row.from.addr);
     m.body_state = if row.has_body { BodyState::Cached } else { BodyState::Remote };
     m.preview = row.preview.clone();
     let has_plain = row.parts.iter().any(|p| p.kind == 'p');
@@ -219,13 +220,14 @@ impl Live {
             signature: signatures.get(&a.address).cloned().unwrap_or_default(),
             remote: true,
             from_name: a.from_name.clone(),
+            aliases: data::aliases(&a.aliases, signatures),
         });
         let rows = self.cache.folders(&a.address).unwrap_or_default();
         self.folders.push(folders_of(i, &rows));
         for row in self.cache.messages(&a.address).unwrap_or_default() {
             let id = store.messages.len();
             self.index.insert(row.id, id);
-            store.messages.push(to_message(&row, i, id, &a.address));
+            store.messages.push(to_message(&row, i, id, &store.accounts[i]));
         }
         // What hadn't reached the server when tuimail last closed still
         // counts, and goes once the account's worker starts.
@@ -647,6 +649,14 @@ impl App {
                         self.store.messages[id].list = list;
                     }
                 }
+                Event::ReplyTo { found } => {
+                    let Some(live) = self.live.as_ref() else { continue };
+                    for (key, to) in found {
+                        if let Some(&id) = live.index.get(&key) {
+                            self.store.messages[id].reply_to = to;
+                        }
+                    }
+                }
                 Event::BodyFailed { key, error } => {
                     let Some(&id) = self.live.as_ref().and_then(|l| l.index.get(&key)) else { continue };
                     self.store.messages[id].body_state = BodyState::Remote;
@@ -768,7 +778,6 @@ impl App {
     /// Returns whether threads need working out again.
     fn on_rows(&mut self, account: usize, rows: Vec<MessageRow>) -> bool {
         let Some(live) = self.live.as_mut() else { return false };
-        let address = live.accounts[account].address.clone();
         let mut added = false;
         // An account's first sync brings everything: none of it is news.
         let news = live.synced[account].is_some();
@@ -799,7 +808,7 @@ impl App {
             }
             let id = self.store.messages.len();
             live.index.insert(row.id, id);
-            self.store.messages.push(to_message(&row, account, id, &address));
+            self.store.messages.push(to_message(&row, account, id, &self.store.accounts[account]));
             added = true;
             arrived.push(id);
         }
@@ -961,7 +970,7 @@ impl App {
         };
         // A draft of encrypted mail is encrypted to you alone.
         let raw = if self.crypt.private.contains(&id) {
-            match self.seal_message(&o, m.account, true, false, true) {
+            match self.seal_message(&o, true, false, true) {
                 Ok(raw) => raw,
                 Err(e) => {
                     self.warn(format!("The draft stays here only: {e}"));
@@ -1168,7 +1177,7 @@ pub(crate) mod tests {
             }],
             ..Default::default()
         };
-        let m = to_message(&row, 0, 3, "me@example.org");
+        let m = to_message(&row, 0, 3, &data::Store::demo().accounts[0]);
         assert!(m.unread && m.flagged && !m.mine);
         assert_eq!(m.labels, vec!["Travel"]);
         assert_eq!(m.attachments[0].size, "3 KB");
@@ -1342,6 +1351,9 @@ pub(crate) mod tests {
         let original = app.store.messages.iter().position(|m| m.key == 1).unwrap();
         app.store.messages[original].body = "Is Thursday good?".into();
         app.store.messages[original].body_state = BodyState::Ready;
+        // It came to an alias, so that's who answers.
+        app.store.accounts[0].aliases = data::aliases(&[data::Addr::new("", "kiln@example.org")], &HashMap::new());
+        app.store.messages[original].to = vec![data::Addr::new("", "kiln@example.org")];
         app.select_id(original);
         app.run(Action::Reply);
         app.compose.as_mut().unwrap().body = crate::editor::TextArea::new("Thursday it is.");
@@ -1352,6 +1364,9 @@ pub(crate) mod tests {
         assert!(app.compose.is_none(), "{:?}", app.compose.as_ref().and_then(|c| c.warning.clone()));
         let live = app.live.as_ref().unwrap();
         assert_eq!(live.queue.len(), 1);
+        let item = &live.queue[0].item;
+        assert_eq!((item.sender.as_str(), &item.account), ("kiln@example.org", &live.accounts[0].address));
+        assert!(item.message_id.ends_with("@example.org>"), "{}", item.message_id);
         assert_eq!(live.outbox.as_ref().unwrap().list().len(), 1, "kept on disk");
         assert!(app.store.folders.iter().any(|f| f.role == Role::Outbox), "the Outbox shows");
         // Ten seconds from then; how many are left depends on when it's asked.

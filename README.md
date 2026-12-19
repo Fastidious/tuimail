@@ -89,7 +89,7 @@ tuimail won't send your password. Running Add account again for an account
 you have replaces its password.
 
 **Ctrl+K › Account settings…** changes an account's name, how you appear in
-From, and its signature. **Ctrl+K › Remove this account…** takes it out of
+From, its [aliases](#aliases) and its signature. **Ctrl+K › Remove this account…** takes it out of
 the config, the keychain and the cache. Nothing on the server is touched,
 and anything of it waiting in the Outbox has to go or be discarded first.
 
@@ -117,6 +117,30 @@ username = "you@icloud.com"
 [[account]]
 address = "you@outlook.com"         # signs in with Microsoft in the browser
 ```
+
+### Aliases
+
+Other addresses whose mail comes to the same account go in **Aliases** in
+Account settings, with commas between. Below them, **← →** on **Address**
+picks the account's own address or an alias, and **Your name** and
+**Signature** are that one's; an alias that leaves them empty uses the
+account's. In the config they look like this:
+
+```toml
+[[account]]
+address = "you@example.com"
+aliases = ["sales@example.com", "Ann Other <ann@example.com>"]
+
+[signatures]
+"sales@example.com" = "The sales desk"   # left out, the account's; "", none at all
+```
+
+A reply goes out from the address the message came to, with that address's
+signature, and **Reply all** leaves every address of yours out. **← →** on
+From goes through them all. Your provider has to let you send from an alias:
+Gmail puts your own address back in unless it's set up there under "Send mail
+as", and a server that refuses leaves the message in the Outbox with its
+reason. An alias has a PGP key of its own, if you make or import one.
 
 ### How sending works
 
@@ -344,7 +368,8 @@ any of them can be given a key in `[keys]`.
 
 The compose window opens over your mail. **Tab** moves between fields (it
 skips empty Cc and Bcc; **↓** reaches them). On From, **← →** changes the
-account and swaps its signature in.
+account or alias and swaps its signature in. A reply goes where the message
+asks for it (Reply-To), or else to its sender.
 
 - **Ctrl+Y** sends (so do **Ctrl+Enter**, where the terminal passes it on,
   and **Ctrl+J**). It asks first if there's no subject,

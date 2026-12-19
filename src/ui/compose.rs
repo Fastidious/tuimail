@@ -40,7 +40,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
             let k = km.hint(a);
             if k.is_empty() { String::new() } else { format!("{k} {what}") }
         };
-        let keyed = app.crypt.secret_for(&app.store.accounts[c.account].address).is_some();
+        let keyed = app.crypt.secret_for(&c.address(&app.store)).is_some();
         let hints = if c.fix.is_some() {
             vec!["Enter choose".to_string(), hint(Action::FixSpelling, "next"), "Esc close".to_string()]
         } else {
@@ -64,8 +64,14 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
     };
     frame(buf, r, p, g, title, bg);
     let inner = Rect::new(r.x + 1, r.y + 1, r.width - 2, r.height - 2);
-    let accounts: Vec<(String, String, f32)> =
-        app.store.accounts.iter().map(|a| (a.name.to_string(), a.address.to_string(), a.hue)).collect();
+    let from = app.compose.as_deref().map(|c| {
+        let a = &app.store.accounts[c.account];
+        // An alias with a name of its own shows it.
+        let from = a.from(&c.from);
+        let shown = if from.name == a.from_name { from.addr } else { from.full() };
+        (a.name.clone(), shown, a.hue)
+    })?;
+    let choice = app.store.accounts.len() > 1 || app.store.accounts.iter().any(|a| !a.aliases.is_empty());
     let spell = Some(&app.spell).filter(|s| app.settings.spelling && s.ready());
     let c = app.compose.as_deref_mut()?;
     let mut marks: Vec<(Rect, Spot)> = Vec::new();
@@ -125,11 +131,11 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
         paint::put(buf, inner, x_label, y, label, lstyle);
         match f {
             Field::From => {
-                let (name, addr, hue) = &accounts[c.account];
+                let (name, addr, hue) = &from;
                 let mut x = paint::put(buf, inner, x_val, y, g.dot, fg(account_color(p, *hue)));
                 x = paint::put(buf, inner, x + 1, y, name, bold(p.strong));
                 paint::put_fit(buf, inner, x + 2, y, addr, inner.right().saturating_sub(x + 4), fg(p.dim));
-                if focused && accounts.len() > 1 {
+                if focused && choice {
                     paint::put_right(buf, inner, inner.right() - 2, y, "← → change", italic(p.faint));
                 }
             }

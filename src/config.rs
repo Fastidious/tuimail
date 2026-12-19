@@ -204,9 +204,16 @@ fn remove_account_from(path: &std::path::Path, address: &str) -> Result<(), Stri
     })
 }
 
-/// An account's name, how you appear in From, and its signature.
-pub fn set_account_details(address: &str, name: &str, from_name: &str, signature: &str) -> Result<(), String> {
-    set_account_details_in(&path().ok_or("no home directory")?, address, name, from_name, signature)
+/// An account's name, how you appear in From and its signature, and its
+/// aliases with theirs.
+pub fn set_account_details(
+    address: &str,
+    name: &str,
+    from_name: &str,
+    aliases: &[crate::data::Alias],
+    signature: &str,
+) -> Result<(), String> {
+    set_account_details_in(&path().ok_or("no home directory")?, address, name, from_name, aliases, signature)
 }
 
 fn set_account_details_in(
@@ -214,6 +221,7 @@ fn set_account_details_in(
     address: &str,
     name: &str,
     from_name: &str,
+    aliases: &[crate::data::Alias],
     signature: &str,
 ) -> Result<(), String> {
     use toml_edit::{Item, Table, value};
@@ -226,12 +234,26 @@ fn set_account_details_in(
                 t[key] = value(v.trim());
             }
         }
+        if aliases.is_empty() {
+            t.remove("aliases");
+        } else {
+            t["aliases"] = value(aliases.iter().map(|a| a.addr.full()).collect::<toml_edit::Array>());
+        }
         let sigs = doc.entry("signatures").or_insert(Item::Table(Table::new()));
         let sigs = sigs.as_table_mut().ok_or("“signatures” in the config isn't a table")?;
-        if signature.trim().is_empty() {
-            sigs.remove(address);
-        } else {
-            sigs[address] = value(signature.trim_end());
+        let own = Some(signature.trim_end()).filter(|s| !s.is_empty());
+        let all = std::iter::once((address, own));
+        for (address, sig) in all.chain(aliases.iter().map(|a| (a.addr.addr.as_str(), a.signature.as_deref()))) {
+            // However it was written, and left alone if it's the same.
+            let key =
+                sigs.iter().map(|(k, _)| k).find(|k| k.eq_ignore_ascii_case(address)).unwrap_or(address).to_string();
+            match sig {
+                None => {
+                    sigs.remove(&key);
+                }
+                Some(s) if sigs.get(&key).and_then(Item::as_str) == Some(s) => {}
+                Some(s) => sigs[&key] = value(s),
+            }
         }
         Ok(())
     })
@@ -271,10 +293,22 @@ mod tests {
             "# my settings\ntheme = \"paper\"  # warm\n\n[[account]]\naddress = \"a@example.com\"\n\n[[account]]\nname = \"Work\"\naddress = \"B@example.com\"\n",
         )
         .unwrap();
-        set_account_details_in(&path, "b@example.com", "Studio", "Sam Rivera", "Sam\nStudio — type").unwrap();
+        let alias = |name: &str, addr: &str, sig: Option<&str>| crate::data::Alias {
+            addr: crate::data::Addr::new(name, addr),
+            signature: sig.map(str::to_string),
+        };
+        let aliases = [alias("", "s@example.com", Some("The desk")), alias("Sam R", "sr@example.com", None)];
+        set_account_details_in(&path, "b@example.com", "Studio", "Sam Rivera", &aliases, "Sam\nStudio — type").unwrap();
         let c: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(c.account[1].name.as_deref(), Some("Studio"));
         assert_eq!(c.account[1].from_name.as_deref(), Some("Sam Rivera"));
+        assert_eq!(c.account[1].aliases, ["s@example.com", "Sam R <sr@example.com>"]);
+        assert_eq!(c.signatures.get("s@example.com").map(String::as_str), Some("The desk"));
+        assert_eq!(c.signatures.len(), 2, "an alias without one has none written");
+        let aliases = [alias("", "S@example.com", None)];
+        set_account_details_in(&path, "b@example.com", "Studio", "Sam Rivera", &aliases, "Sam\nStudio — type").unwrap();
+        let c: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(c.signatures.keys().collect::<Vec<_>>(), ["b@example.com"]);
         assert_eq!(c.signatures.get("b@example.com").map(String::as_str), Some("Sam\nStudio — type"));
         remove_account_from(&path, "A@EXAMPLE.COM").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

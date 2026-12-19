@@ -407,11 +407,10 @@ fn short_header(
 
     // Who it went to, the account if the view mixes them, and its labels
     // on the right.
-    let me = acct.address.as_str();
     let names: Vec<String> =
         m.to.iter()
             .chain(&m.cc)
-            .map(|a| if a.addr == me { "you".to_string() } else { a.short().to_string() })
+            .map(|a| if acct.is_me(&a.addr) { "you".to_string() } else { a.short().to_string() })
             .collect();
     let account = if app.mixes_accounts() { account_mark(acct, p, g) } else { Vec::new() };
     let acct_w: usize = account.iter().map(|x| fmt::width(&x.content)).sum();

@@ -694,9 +694,7 @@ impl App {
     /// Someone's Autocrypt header: their key, kept if it's newer news.
     pub fn on_autocrypt(&mut self, from: &str, value: &str, date: i64) {
         let from = from.to_lowercase();
-        if self.crypt.own.contains_key(&from)
-            || self.store.accounts.iter().any(|a| a.address.eq_ignore_ascii_case(&from))
-        {
+        if self.crypt.own.contains_key(&from) || self.store.is_me(&from) {
             return;
         }
         let Some((addr, keys)) = op::parse_autocrypt(value) else { return };
@@ -715,14 +713,20 @@ impl App {
         self.compose.as_ref().map(|c| c.account).unwrap_or_else(|| self.current_account())
     }
 
+    /// The address whose key is meant: the one you're writing from, or the
+    /// account's. Keys belong to addresses, so an alias has its own.
+    fn pgp_address(&self) -> String {
+        let own = || self.store.accounts[self.pgp_account()].address.clone();
+        self.compose.as_ref().map_or_else(own, |c| c.address(&self.store)).to_lowercase()
+    }
+
     pub fn make_key(&mut self) {
-        let acct = &self.store.accounts[self.pgp_account()];
-        let address = acct.address.to_lowercase();
+        let address = self.pgp_address();
         if self.crypt.own.contains_key(&address) {
             self.toast(format!("You have a PGP key for {address} · Ctrl+K › Export my PGP key shares it"));
             return;
         }
-        let name = self.store.accounts[self.pgp_account()].from_name.clone();
+        let name = self.store.accounts[self.pgp_account()].from(&address).name;
         let key = match op::generate(&name, &address) {
             Ok(k) => k,
             Err(e) => return self.warn(format!("Couldn't make a key: {e}")),
@@ -741,7 +745,7 @@ impl App {
     }
 
     pub fn export_key(&mut self) {
-        let address = self.store.accounts[self.pgp_account()].address.to_lowercase();
+        let address = self.pgp_address();
         let Some(own) = self.crypt.in_use(&address) else {
             return self.toast(format!("No PGP key for {address} yet · Ctrl+K › Make a PGP key"));
         };
@@ -753,7 +757,7 @@ impl App {
     }
 
     pub fn backup_key(&mut self) {
-        let address = self.store.accounts[self.pgp_account()].address.to_lowercase();
+        let address = self.pgp_address();
         let Some(k) = self.crypt.secret_for(&address) else {
             return self.toast(format!("No PGP key for {address} to back up"));
         };
@@ -834,9 +838,7 @@ impl App {
     fn take_secret(&mut self, k: SignedSecretKey) {
         let public = k.to_public_key();
         let addrs = op::addresses(&public);
-        let Some(address) =
-            addrs.iter().find(|a| self.store.accounts.iter().any(|acct| acct.address.eq_ignore_ascii_case(a))).cloned()
-        else {
+        let Some(address) = addrs.iter().find(|a| self.store.is_me(a)).cloned() else {
             return self.warn(format!("That key is for {}, which isn't one of your accounts", addrs.join(", ")));
         };
         let fpr = op::fingerprint(&public);
@@ -1052,7 +1054,7 @@ impl App {
     /// Ctrl+L in the compose window.
     pub fn toggle_encrypt(&mut self) {
         let Some(c) = self.compose.as_deref() else { return };
-        let address = self.store.accounts[c.account].address.clone();
+        let address = c.address(&self.store);
         if !c.encrypt && self.crypt.secret_for(&address).is_none() {
             return self.toast(format!("Make a PGP key for {address} first · Ctrl+K › Make a PGP key"));
         }
@@ -1068,7 +1070,7 @@ impl App {
 
     pub fn toggle_sign(&mut self) {
         let Some(c) = self.compose.as_deref() else { return };
-        let address = self.store.accounts[c.account].address.clone();
+        let address = c.address(&self.store);
         if !c.sign && self.crypt.secret_for(&address).is_none() {
             return self.toast(format!("Make a PGP key for {address} first · Ctrl+K › Make a PGP key"));
         }
@@ -1134,8 +1136,8 @@ impl App {
     /// Turn encryption on for a reply to encrypted mail, when everyone has a key.
     pub fn pgp_reply_defaults(&self, c: &mut Compose, to: usize) {
         let encrypted = matches!(self.crypt.opened.get(&to), Some(Sealed::Open(u)) if u.encrypted);
-        let address = &self.store.accounts[c.account].address;
-        if encrypted && self.crypt.secret_for(address).is_some() && self.missing_keys(c).is_empty() {
+        let address = c.address(&self.store);
+        if encrypted && self.crypt.secret_for(&address).is_some() && self.missing_keys(c).is_empty() {
             c.encrypt = true;
         }
     }
@@ -1145,12 +1147,11 @@ impl App {
     pub fn seal_message(
         &self,
         o: &crate::mime::Outgoing<'_>,
-        account: usize,
         encrypt: bool,
         sign: bool,
         draft: bool,
     ) -> Result<Vec<u8>, String> {
-        let address = self.store.accounts[account].address.to_lowercase();
+        let address = o.from.addr.to_lowercase();
         let secret = self.crypt.secret_for(&address);
         let mine = self.crypt.in_use(&address).map(|o| o.public.clone());
         let autocrypt =
@@ -1473,7 +1474,7 @@ mod tests {
         let to = [Addr { name: "Ada".into(), addr: "ada@lindqvist.example".into() }];
         let bcc = [Addr { name: "Bo".into(), addr: "bo@example.org".into() }];
 
-        let raw = app.seal_message(&outgoing(&from, &to, &bcc), account, true, false, false).unwrap();
+        let raw = app.seal_message(&outgoing(&from, &to, &bcc), true, false, false).unwrap();
         let text = String::from_utf8_lossy(&raw);
         assert!(text.contains("Subject: ...") && !text.contains("Kiln") && !text.contains("Firing"));
         assert!(text.contains("Autocrypt: addr="));
@@ -1493,7 +1494,7 @@ mod tests {
         assert!(!String::from_utf8_lossy(&o.data).contains("bo@example.org"));
 
         // A draft is for you alone, and says nothing about you to others.
-        let raw = app.seal_message(&outgoing(&from, &to, &bcc), account, true, false, true).unwrap();
+        let raw = app.seal_message(&outgoing(&from, &to, &bcc), true, false, true).unwrap();
         let Found::Encrypted(armored) = seal::find(&raw) else { panic!("not encrypted") };
         assert!(op::decrypt(&armored, &[&ada], &keys).is_err());
         assert!(op::decrypt(&armored, &[&mine], &keys).is_ok());
@@ -1501,11 +1502,11 @@ mod tests {
 
         // Nobody's key, no message.
         let carol = [Addr { name: "Carol".into(), addr: "carol@example.net".into() }];
-        let e = app.seal_message(&outgoing(&from, &carol, &[]), account, true, false, false).unwrap_err();
+        let e = app.seal_message(&outgoing(&from, &carol, &[]), true, false, false).unwrap_err();
         assert!(e.contains("carol@example.net"), "{e}");
 
         // Signing only: readable by all, and checks out.
-        let raw = app.seal_message(&outgoing(&from, &carol, &[]), account, false, true, false).unwrap();
+        let raw = app.seal_message(&outgoing(&from, &carol, &[]), false, true, false).unwrap();
         let opened = app.crypt.unseal_raw(&raw).unwrap();
         let Sealed::Open(u) = opened else { panic!("didn't open") };
         assert!(!u.encrypted);
@@ -1513,7 +1514,7 @@ mod tests {
 
         // Autocrypt off: no header.
         app.settings.autocrypt = false;
-        let raw = app.seal_message(&outgoing(&from, &carol, &[]), account, false, false, false).unwrap();
+        let raw = app.seal_message(&outgoing(&from, &carol, &[]), false, false, false).unwrap();
         assert!(!String::from_utf8_lossy(&raw).contains("Autocrypt:"));
     }
 
@@ -1751,7 +1752,7 @@ mod tests {
         assert_eq!(rows(&app), [(fb.clone(), false), (fa.clone(), true)]);
         // What goes out is the one in use: the header, the signature, your copy.
         let from = Addr { name: "Me".into(), addr: me.clone() };
-        let raw = app.seal_message(&outgoing(&from, &[], &[]), 0, true, false, true).unwrap();
+        let raw = app.seal_message(&outgoing(&from, &[], &[]), true, false, true).unwrap();
         let Found::Encrypted(sealed) = seal::find(&raw) else { panic!("not encrypted") };
         let keys = op::tests::Keys(vec![b.to_public_key()]);
         assert!(op::decrypt(&sealed, &[&a], &keys).is_err());

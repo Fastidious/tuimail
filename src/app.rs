@@ -1019,8 +1019,8 @@ impl App {
                 if !self.need_body(id, crate::live::Then::Run(a)) {
                     return;
                 }
-                let acct = self.store.messages[id].account;
-                let sig = self.signature_for(acct);
+                let from = self.store.answers_as(id);
+                let sig = self.store.accounts[self.store.messages[id].account].signature_of(&from).to_string();
                 // Sealed mail is answered from what it said inside.
                 let kept = self.unsealed(id).map(|u| std::mem::replace(&mut self.store.messages[id], u));
                 let mut c = match a {
@@ -1435,7 +1435,9 @@ impl App {
             self.warn(problems.join("; "));
         }
         let people = self.contacts.iter().map(|c| c.addr.name.as_str());
-        let yours = self.store.accounts.iter().flat_map(|a| [a.name.as_str(), a.from_name.as_str()]);
+        let yours = self.store.accounts.iter().flat_map(|a| {
+            [a.name.as_str(), a.from_name.as_str()].into_iter().chain(a.aliases.iter().map(|x| x.addr.name.as_str()))
+        });
         self.spell.know_names(people.chain(yours));
     }
 
@@ -1485,7 +1487,7 @@ impl App {
         }
         let id = c.draft_id.unwrap_or(self.store.messages.len());
         if c.message_id.is_empty() {
-            c.message_id = crate::mime::new_message_id(&self.store.accounts[c.account].address);
+            c.message_id = crate::mime::new_message_id(&c.address(&self.store));
         }
         let mut msg = c.to_message(&self.store, id, Role::Drafts);
         if c.encrypt {
@@ -1564,7 +1566,7 @@ impl App {
         }
         let id = self.store.messages.len();
         if c.message_id.is_empty() {
-            c.message_id = crate::mime::new_message_id(&self.store.accounts[c.account].address);
+            c.message_id = crate::mime::new_message_id(&c.address(&self.store));
         }
         let msg = c.to_message(&self.store, id, Role::Sent);
         let acct = c.account;
@@ -1611,10 +1613,12 @@ impl App {
             return;
         }
         if c.field == Field::From && matches!(ev.code, KeyCode::Left | KeyCode::Right) {
-            let n = self.store.accounts.len();
-            let next = if ev.code == KeyCode::Right { (c.account + 1) % n } else { (c.account + n - 1) % n };
-            let sig = self.store.accounts[next].signature.clone();
-            c.set_account(next, &sig);
+            let all = self.store.identities();
+            let now = (c.account, c.address(&self.store));
+            let at = all.iter().position(|x| *x == now).unwrap_or(0);
+            let step = if ev.code == KeyCode::Right { 1 } else { all.len() - 1 };
+            let (account, from) = &all[(at + step) % all.len()];
+            c.set_from(*account, from, self.store.accounts[*account].signature_of(from));
             return;
         }
         c.handle(ev, &self.contacts);
@@ -1910,7 +1914,9 @@ impl App {
                     // Written here, from the account the message came to.
                     let (to, query) = rest.split_once('?').unwrap_or((rest, ""));
                     let acct = self.store.messages[id].account;
-                    let mut c = Compose::new(acct, &self.signature_for(acct));
+                    let from = self.store.answers_as(id);
+                    let mut c = Compose::new(acct, self.store.accounts[acct].signature_of(&from));
+                    c.from = from;
                     c.html = self.settings.send_html;
                     c.to.set(&crate::html::url_decode(to).replace(',', ", "));
                     for (k, v) in query.split('&').filter_map(|kv| kv.split_once('=')) {
@@ -2168,11 +2174,7 @@ impl App {
 
     pub fn on_paste(&mut self, text: &str) {
         match self.overlay.as_mut() {
-            Some(Overlay::AccountSettings(f)) => match f.field {
-                0 => f.name.insert_str(text.lines().next().unwrap_or_default()),
-                1 => f.from_name.insert_str(text.lines().next().unwrap_or_default()),
-                _ => f.signature.insert_str(text),
-            },
+            Some(Overlay::AccountSettings(f)) => f.paste(text),
             Some(Overlay::Confirm(_) | Overlay::Keys(_) | Overlay::Headers(_)) => {}
             Some(Overlay::Palette(p)) => {
                 p.input.insert_str(text);
@@ -2257,9 +2259,9 @@ impl App {
                 KeyCode::Left | KeyCode::Up | KeyCode::PageUp if *page > 0 => *page -= 1,
                 _ => self.overlay = None,
             },
+            Overlay::About => self.overlay = None,
             Overlay::Palette(p) => match ev.code {
                 KeyCode::Esc => self.overlay = None,
-            Overlay::About => self.overlay = None,
                 _ if palette_key => self.overlay = None,
                 KeyCode::Up => p.sel = p.sel.saturating_sub(1),
                 KeyCode::Down => p.sel = (p.sel + 1).min(p.items.len().saturating_sub(1)),
@@ -2920,8 +2922,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_palette_opens_while_writing_and_spares_the_draft() {
-    #[test]
     fn about_says_what_this_is_and_which_version() {
         use crate::ui::tests::render_text;
         let mut a = app();
@@ -2946,6 +2946,8 @@ pub(crate) mod tests {
         assert!(text.contains(&version) && text.contains("any key closes"), "{text}");
     }
 
+    #[test]
+    fn the_palette_opens_while_writing_and_spares_the_draft() {
         use crate::ui::tests::render_text;
         let mut a = writing("one two three");
         // Ctrl+K edits, as everywhere text is typed; Ctrl+X is the palette.
