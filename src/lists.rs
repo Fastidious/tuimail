@@ -13,6 +13,22 @@ pub enum Confirmed {
     RemoveAccount(usize),
     /// Which address's, and its fingerprint.
     DeleteOwnKey(String, String),
+    /// Nothing yet: the server is counting what's in this folder, to delete
+    /// it or (`empty`) only what's in it.
+    Counting {
+        account: usize,
+        path: String,
+        empty: bool,
+    },
+    DeleteFolder {
+        account: usize,
+        path: String,
+    },
+    Empty {
+        account: usize,
+        path: String,
+        counted: crate::folders::Counted,
+    },
 }
 
 /// "Are you sure?": what will happen, and the key that does it.
@@ -60,11 +76,17 @@ impl App {
         match ev.code {
             KeyCode::Esc => self.overlay = None,
             KeyCode::Enter => {
+                if matches!(&self.overlay, Some(Overlay::Confirm(c)) if matches!(c.then, Confirmed::Counting { .. })) {
+                    return;
+                }
                 let Some(Overlay::Confirm(c)) = self.overlay.take() else { return };
                 match c.then {
                     Confirmed::Unsubscribe(id) => self.unsubscribe(id),
                     Confirmed::RemoveAccount(a) => self.remove_account(a),
                     Confirmed::DeleteOwnKey(a, fpr) => self.delete_own_key(&a, &fpr),
+                    Confirmed::Counting { .. } => {}
+                    Confirmed::DeleteFolder { account, path } => self.delete_folder(account, path),
+                    Confirmed::Empty { account, path, counted } => self.empty_folder(account, path, counted),
                 }
             }
             _ => {}

@@ -44,6 +44,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
         Overlay::Account(f) => account(buf, area, f, p, g),
         Overlay::Ask(a) => ask(buf, area, a, p, g),
         Overlay::Confirm(c) => confirm(buf, area, c, p, g),
+        Overlay::FolderName(f) => folder_name(buf, area, f, p, g),
         Overlay::AccountSettings(_) | Overlay::Headers(_) => return None,
         Overlay::Keys(k) => key_list(buf, area, k, p, g, &mut hits),
     };
@@ -468,11 +469,37 @@ fn confirm(
     let foot = r.bottom().saturating_sub(2);
     paint::hline(buf, r, r.x + 1, foot - 1, r.width - 2, g.rule, fg(p.rule));
     let (k, rest) = c.yes.split_once(' ').unwrap_or((&c.yes, ""));
-    let x = paint::put(buf, r, r.x + 3, foot, k, fg(p.accent));
-    let x = paint::put(buf, r, x + 1, foot, rest, fg(p.fg));
-    let x = paint::put(buf, r, x + 3, foot, "Esc", fg(p.accent));
+    let mut x = r.x + 3;
+    // Nothing to say yes to yet, when the server is still being asked.
+    if !c.yes.is_empty() {
+        x = paint::put(buf, r, x, foot, k, fg(p.accent));
+        x = paint::put(buf, r, x + 1, foot, rest, fg(p.fg)) + 3;
+    }
+    let x = paint::put(buf, r, x, foot, "Esc", fg(p.accent));
     paint::put(buf, r, x + 1, foot, "cancel", fg(p.dim));
     (r, None)
+}
+
+/// A name for a new folder, or another for this one.
+fn folder_name(
+    buf: &mut Buffer,
+    area: Rect,
+    f: &crate::folders::NameForm,
+    p: &Palette,
+    g: &Glyphs,
+) -> (Rect, Option<Position>) {
+    let r = window(area, 64, 5);
+    frame(buf, r, p, g, &f.title, surface(p));
+    let inner = r.width.saturating_sub(6);
+    paint::put_fit(buf, r, r.x + 3, r.y + 1, &f.hint, inner, fg(p.dim));
+    let pos = form_field(buf, r, r.y + 3, "Name", &f.input, "e.g. Receipts", None, true, p, g);
+    let foot = r.bottom().saturating_sub(2);
+    paint::hline(buf, r, r.x + 1, foot - 1, r.width - 2, g.rule, fg(p.rule));
+    match &f.error {
+        Some(e) => paint::put_fit(buf, r, r.x + 3, foot, e, inner, bold(p.flag)),
+        None => paint::put_fit(buf, r, r.x + 3, foot, "Enter save · Esc cancel", inner, fg(p.faint)),
+    };
+    (r, Some(pos))
 }
 
 /// A small window asking for one thing, kept out of sight as it's typed.

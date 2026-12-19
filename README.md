@@ -253,6 +253,19 @@ yourself, to mailing lists and to addresses nobody reads (`noreply@` and the
 like) doesn't count, and a message that bounced is still waiting. It's worked
 out from the mail that's here, whichever app you sent it from.
 
+### Folders and labels
+
+**Ctrl+K › New folder…** makes one in the account you're in (a label, in
+Gmail); `Work/Clients` makes Clients inside Work. **Rename this folder…** and
+**Delete this folder…** are there when one of your own is open. Deleting a
+folder moves its mail to the Trash first, and the folder goes only once the
+server says it's empty; a Gmail label's mail stays in All Mail. Folders with
+others inside them, and the ones every account has, can't be deleted.
+
+**Empty Trash…** and **Empty Spam…** delete for good. They ask first, with the
+server's count of the messages, and delete those and no others: what comes in
+meanwhile stays. All of these need the account to be connected.
+
 ### Many at once
 
 **Shift+↑ ↓** (or Shift+click) picks a run of messages, **Ctrl+click** picks

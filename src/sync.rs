@@ -19,6 +19,7 @@ use crate::account::{Account, Login};
 use crate::cache::{Cache, FolderRow, MessageRow, Wanted, role_name};
 use crate::data::{Addr, Role};
 use crate::flowed::Flow;
+use crate::folders::{Counted, Job, path_for};
 use crate::mend::Mended;
 use crate::mime;
 use crate::smtp::{self, SendError};
@@ -55,6 +56,8 @@ pub enum Op {
         dest: PathBuf,
         purpose: Purpose,
     },
+    /// Make, rename, delete or empty a folder.
+    Folder(Job),
     /// Change flags, folder or labels; or delete for good.
     Change(Change),
     /// Store a draft on the server, replacing an older copy.
@@ -176,6 +179,23 @@ pub enum Event {
     Folders {
         account: usize,
         folders: Vec<FolderRow>,
+    },
+    /// A folder has another path on the server; its mail is the same.
+    Renamed {
+        account: usize,
+        from: String,
+        to: String,
+    },
+    /// What's in a folder, for `Job::Count`.
+    Counted {
+        account: usize,
+        path: String,
+        result: Result<Counted, String>,
+    },
+    /// Any other `Job` is over: what was done, or why it wasn't.
+    FolderDone {
+        account: usize,
+        result: Result<String, String>,
     },
     /// New or changed messages, as the cache now holds them.
     Rows {
@@ -647,6 +667,10 @@ impl Plan {
     fn role_of(&self, path: &str) -> &str {
         self.folders.iter().find(|f| f.path == path).map(|f| f.role.as_str()).unwrap_or("folder")
     }
+    /// Whether the server still has it, as far as we know.
+    fn has(&self, path: &str) -> bool {
+        self.sync.iter().any(|p| p == path) || self.folders.iter().any(|f| f.path == path)
+    }
     fn path(&self, role: &str) -> Option<&String> {
         self.roles.get(role)
     }
@@ -917,6 +941,39 @@ async fn run_codes(s: &mut Session, cmd: &str) -> Result<Vec<(u32, u32)>, Fail> 
     }
 }
 
+async fn list_folders(s: &mut Session) -> Result<Vec<Listed>, Fail> {
+    let names: Vec<async_imap::types::Name> = s.list(Some(""), Some("*")).await?.try_collect().await?;
+    let listed = names.iter().map(|n| Listed {
+        path: n.name().to_string(),
+        attrs: n.attributes().iter().map(attr_text).collect(),
+        delim: n.delimiter().map(str::to_string),
+    });
+    Ok(listed.collect())
+}
+
+/// The rest of a listed folder's path, if it's inside this one.
+fn inside<'a>(l: &'a Listed, path: &str) -> Option<&'a str> {
+    let separator = l.delim.as_deref().filter(|d| !d.is_empty())?;
+    l.path.strip_prefix(path).filter(|rest| rest.starts_with(separator))
+}
+
+/// What a server puts between folders, and what it keeps them all under:
+/// some have every folder inside INBOX, which isn't shown.
+fn layout_of(listed: &[Listed]) -> (String, String) {
+    let separator = listed.iter().find_map(|l| l.delim.clone().filter(|d| !d.is_empty())).unwrap_or_default();
+    let mut others = listed.iter().filter(|l| !l.path.eq_ignore_ascii_case("INBOX")).peekable();
+    let prefix = others.peek().and_then(|l| prefix_in(&l.path, &separator)).unwrap_or_default();
+    let all = !prefix.is_empty() && others.all(|l| l.path.starts_with(&prefix));
+    (separator, if all { prefix } else { String::new() })
+}
+
+/// "INBOX." if the path begins with it, as the server writes it.
+fn prefix_in(path: &str, separator: &str) -> Option<String> {
+    let start = path.get(..5 + separator.len())?;
+    (!separator.is_empty() && start[..5].eq_ignore_ascii_case("INBOX") && start[5..] == *separator)
+        .then(|| start.to_string())
+}
+
 struct Worker {
     index: usize,
     account: Account,
@@ -1087,6 +1144,9 @@ impl Worker {
             }
             if let Some(path) = self.dirty.pop() {
                 self.dirty.retain(|p| *p != path);
+                if !self.plan.has(&path) {
+                    continue;
+                }
                 self.sync_folder(&mut s, &path).await?;
                 continue;
             }
@@ -1182,6 +1242,7 @@ impl Worker {
                         return Err(Fail::Net(e));
                     }
                 },
+                Op::Folder(job) => self.folder_job(s, job).await?,
                 Op::Search { id, words, bins, left } => self.search(s, id, words, bins, left).await?,
                 Op::Attachment { key, section, dest, purpose } => {
                     let result = self.fetch_attachment(s, key, &section, &dest).await;
@@ -1227,6 +1288,254 @@ impl Worker {
         Ok(())
     }
 
+    // ── making, renaming, deleting and emptying folders ─────────────────
+
+    async fn folder_job(&mut self, s: &mut Session, job: Job) -> Result<(), Fail> {
+        // What was done, or why it wasn't, and the connection if it went.
+        let told = |e: Fail| match e {
+            Fail::Stop => None,
+            Fail::No(e) => Some((e, false)),
+            Fail::Net(e) | Fail::Refused(e) => Some((e, true)),
+        };
+        let account = self.index;
+        if let Job::Count { path } = job {
+            let (result, lost) = match self.count(s, &path).await {
+                Ok(counted) => (Ok(counted), false),
+                Err(e) => {
+                    let (e, lost) = told(e).ok_or(Fail::Stop)?;
+                    (Err(e), lost)
+                }
+            };
+            self.emit(Event::Counted { account, path, result });
+            return if lost { Err(Fail::Net("connection lost".into())) } else { Ok(()) };
+        }
+        let result = match &job {
+            Job::New { name } => self.new_folder(s, name).await,
+            Job::Rename { path, name } => self.rename_folder(s, path, name).await,
+            Job::Delete { path } => self.delete_folder(s, path).await,
+            Job::Empty { path, counted } => self.empty_folder(s, path, counted).await,
+            Job::Count { .. } => unreachable!("counted above"),
+        };
+        // However far it got, look at what there is now.
+        self.refresh = true;
+        let (result, lost) = match result {
+            Ok(said) => (Ok(said), false),
+            Err(e) => {
+                let (e, lost) = told(e).ok_or(Fail::Stop)?;
+                (Err(e), lost)
+            }
+        };
+        self.emit(Event::FolderDone { account, result });
+        if lost { Err(Fail::Net("connection lost".into())) } else { Ok(()) }
+    }
+
+    /// A folder in the plan: its role and its name. Nothing is done to one
+    /// that isn't there, or that isn't for doing it to.
+    fn folder_with(&self, path: &str, roles: &[&str]) -> Result<(String, String), Fail> {
+        match self.plan.folders.iter().find(|f| f.path == path) {
+            Some(f) if roles.contains(&f.role.as_str()) => Ok((f.role.clone(), f.name.clone())),
+            Some(f) => Err(Fail::No(format!("{} can't be changed like that", f.name))),
+            None => Err(Fail::No("that folder isn't there any more".into())),
+        }
+    }
+
+    /// The folders the server has now; an empty list is one that failed.
+    async fn listed_now(&mut self, s: &mut Session) -> Result<Vec<Listed>, Fail> {
+        let listed = list_folders(s).await?;
+        if listed.is_empty() { Err(Fail::No("the server didn't list its folders".into())) } else { Ok(listed) }
+    }
+
+    /// Everything in a mailbox, as the server has it now.
+    async fn all_in(&mut self, s: &mut Session, path: &str) -> Result<Counted, Fail> {
+        let mb = self.select(s, path).await?;
+        let mut uids: Vec<u32> =
+            if mb.exists == 0 { Vec::new() } else { search_uids(s, "ALL").await?.into_iter().collect() };
+        uids.sort_unstable();
+        Ok(Counted { uids, uidvalidity: mb.uid_validity.unwrap_or(0) })
+    }
+
+    async fn count(&mut self, s: &mut Session, path: &str) -> Result<Counted, Fail> {
+        let (role, _) = self.folder_with(path, &["folder", "label", "trash", "spam"])?;
+        if matches!(role.as_str(), "folder" | "label") {
+            self.nothing_inside(s, path).await?;
+        }
+        self.all_in(s, path).await
+    }
+
+    async fn nothing_inside(&mut self, s: &mut Session, path: &str) -> Result<(), Fail> {
+        let listed = self.listed_now(s).await?;
+        if !listed.iter().any(|l| l.path == path) {
+            return Err(Fail::No("that folder isn't there any more".into()));
+        }
+        if listed.iter().any(|l| inside(l, path).is_some()) {
+            return Err(Fail::No("there are others inside it · delete those first".into()));
+        }
+        Ok(())
+    }
+
+    async fn new_folder(&mut self, s: &mut Session, name: &str) -> Result<String, Fail> {
+        let listed = self.listed_now(s).await?;
+        let (separator, prefix) = layout_of(&listed);
+        let path = path_for(name, &separator, &prefix).map_err(Fail::No)?;
+        if listed.iter().any(|l| l.path == path) {
+            return Err(Fail::No(format!("there's a {name} already")));
+        }
+        s.create(&path).await?;
+        self.subscribe(s, &path, true).await?;
+        self.plan(s).await?;
+        Ok(format!("made {name}"))
+    }
+
+    /// Other apps may show only what's subscribed to. Not every server
+    /// minds, or lets you.
+    async fn subscribe(&mut self, s: &mut Session, path: &str, on: bool) -> Result<(), Fail> {
+        let done = if on { s.subscribe(path).await } else { s.unsubscribe(path).await };
+        match done.map_err(Fail::from) {
+            Err(Fail::No(_)) | Ok(()) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn rename_folder(&mut self, s: &mut Session, from: &str, name: &str) -> Result<String, Fail> {
+        let (_, old) = self.folder_with(from, &["folder", "label"])?;
+        let listed = self.listed_now(s).await?;
+        let (separator, prefix) = layout_of(&listed);
+        let prefix = prefix_in(from, &separator).unwrap_or(prefix);
+        let to = path_for(name, &separator, &prefix).map_err(Fail::No)?;
+        if listed.iter().any(|l| l.path == to) {
+            return Err(Fail::No(format!("there's a {name} already")));
+        }
+        if to.strip_prefix(from).is_some_and(|rest| !separator.is_empty() && rest.starts_with(&separator)) {
+            return Err(Fail::No("it can't go inside itself".into()));
+        }
+        // Not while it's open: some servers mind.
+        let primary = self.plan.primary.clone();
+        self.select(s, &primary).await?;
+        s.rename(from, &to).await?;
+        // The ones inside it went along.
+        let moved: Vec<(String, String)> = listed
+            .iter()
+            .filter_map(|l| if l.path == from { Some("") } else { inside(l, from) })
+            .map(|rest| (format!("{from}{rest}"), format!("{to}{rest}")))
+            .collect();
+        for (a, b) in &moved {
+            let gone = self.cache.rename_mailbox(&self.me(), a, b)?;
+            if !gone.is_empty() {
+                self.emit(Event::Removed { keys: gone });
+            }
+            self.emit(Event::Renamed { account: self.index, from: a.clone(), to: b.clone() });
+            self.subscribe(s, b, true).await?;
+            self.subscribe(s, a, false).await?;
+        }
+        self.plan(s).await?;
+        for (a, _) in &moved {
+            self.relabel(s, a).await?;
+        }
+        Ok(format!("{old} is now {name}"))
+    }
+
+    async fn delete_folder(&mut self, s: &mut Session, path: &str) -> Result<String, Fail> {
+        let (_, name) = self.folder_with(path, &["folder", "label"])?;
+        self.nothing_inside(s, path).await?;
+        // A Gmail label's mail is in All Mail, and stays there.
+        let binned = if self.caps.gmail { 0 } else { self.move_all_to_trash(s, path).await? };
+        let primary = self.plan.primary.clone();
+        self.select(s, &primary).await?;
+        if let Err(e) = s.delete(path).await.map_err(Fail::from) {
+            return Err(match e {
+                Fail::No(e) if binned > 0 => Fail::No(format!("{e} · its mail is in the Trash, the folder stays")),
+                e => e,
+            });
+        }
+        self.subscribe(s, path, false).await?;
+        self.plan(s).await?;
+        self.relabel(s, path).await?;
+        Ok(match binned {
+            0 => format!("deleted {name}"),
+            1 => format!("deleted {name} · its message is in the Trash"),
+            n => format!("deleted {name} · its {n} messages are in the Trash"),
+        })
+    }
+
+    /// Empty a folder into the Trash, and make sure of it: whatever is left
+    /// in it goes with it.
+    async fn move_all_to_trash(&mut self, s: &mut Session, path: &str) -> Result<usize, Fail> {
+        let mut moved = HashSet::new();
+        // More than once, for mail that comes in meanwhile.
+        for _ in 0..5 {
+            let mut uids = self.all_in(s, path).await?.uids;
+            if !self.caps.mv && !self.caps.uidplus {
+                // Copied, and only marked as deleted here.
+                uids.retain(|u| !moved.contains(u));
+            } else if uids.iter().any(|u| moved.contains(u)) {
+                break;
+            }
+            if uids.is_empty() {
+                return Ok(moved.len());
+            }
+            let Some(trash) = self.plan.path("trash").cloned() else {
+                return Err(Fail::No("there's no Trash for its mail to go to · nothing was deleted".into()));
+            };
+            for some in uids.chunks(GROUP) {
+                self.move_uids(s, path, some, &trash).await?;
+                moved.extend(some.iter().copied());
+            }
+        }
+        Err(Fail::No("not all of its mail would move to the Trash, so the folder stays".into()))
+    }
+
+    async fn empty_folder(&mut self, s: &mut Session, path: &str, counted: &Counted) -> Result<String, Fail> {
+        let (_, name) = self.folder_with(path, &["trash", "spam"])?;
+        let now = self.all_in(s, path).await?;
+        if now.uidvalidity != counted.uidvalidity {
+            return Err(Fail::No(format!(
+                "{name} has changed on the server since it was counted · nothing was deleted"
+            )));
+        }
+        let (go, stay): (Vec<u32>, Vec<u32>) =
+            now.uids.into_iter().partition(|u| counted.uids.binary_search(u).is_ok());
+        if !self.caps.uidplus && !go.is_empty() {
+            // This server deletes everything that's marked, whoever marked it.
+            let marked = search_uids(s, "DELETED").await?;
+            if marked.iter().any(|u| counted.uids.binary_search(u).is_err()) {
+                return Err(Fail::No("another app is deleting mail there · nothing was deleted".into()));
+            }
+        }
+        for some in go.chunks(GROUP) {
+            self.expunge_uids(s, uid_set(some)).await?;
+        }
+        let gone: Vec<i64> = self
+            .cache
+            .uids(&self.me(), path)?
+            .into_iter()
+            .filter(|(u, _)| go.binary_search(u).is_ok())
+            .map(|(_, id)| id)
+            .collect();
+        self.cache.remove(&gone)?;
+        self.emit(Event::Removed { keys: gone });
+        let n = go.len();
+        let what = if n == 1 { "1 message".to_string() } else { format!("{n} messages") };
+        Ok(match stay.len() {
+            0 => format!("{name} is empty · {what} deleted"),
+            _ => format!("{what} deleted from {name} · what came in since is still there"),
+        })
+    }
+
+    /// Gmail changed the labels of every message that had this one.
+    async fn relabel(&mut self, s: &mut Session, label: &str) -> Result<(), Fail> {
+        let Some(all) = self.plan.path("archive").cloned().filter(|_| self.caps.gmail) else { return Ok(()) };
+        let had = |r: &MessageRow| r.mailbox == all && r.labels.iter().any(|l| l == label);
+        let rows: Vec<(u32, i64)> =
+            self.cache.messages(&self.me())?.iter().filter(|r| had(r)).map(|r| (r.uid, r.id)).collect();
+        for some in rows.chunks(GROUP) {
+            self.refresh_rows(s, &all, some).await?;
+            let rows =
+                some.iter().filter_map(|(_, id)| self.cache.message(*id).transpose()).collect::<Result<_, _>>()?;
+            self.emit(Event::Rows { account: self.index, rows });
+        }
+        Ok(())
+    }
+
     /// Look for words in one folder. The rest go to the back of the queue,
     /// so a message opened meanwhile doesn't wait for all of them.
     async fn search(
@@ -1261,6 +1570,10 @@ impl Worker {
 
     /// The messages kept from a folder that have all these words.
     async fn search_folder(&mut self, s: &mut Session, path: &str, words: &[String]) -> Result<Vec<i64>, Fail> {
+        // Renamed or deleted since the search began.
+        if !self.plan.has(path) {
+            return Ok(Vec::new());
+        }
         let now = self.select(s, path).await?.uid_validity;
         let known = self.cache.folder(&self.me(), path)?.map_or(0, |f| f.uidvalidity);
         // Numbered afresh: what's kept has other numbers until the next sync.
@@ -1355,15 +1668,7 @@ impl Worker {
     // ── folders ─────────────────────────────────────────────────────────
 
     async fn plan(&mut self, s: &mut Session) -> Result<(), Fail> {
-        let names: Vec<async_imap::types::Name> = s.list(Some(""), Some("*")).await?.try_collect().await?;
-        let listed: Vec<Listed> = names
-            .iter()
-            .map(|n| Listed {
-                path: n.name().to_string(),
-                attrs: n.attributes().iter().map(attr_text).collect(),
-                delim: n.delimiter().map(str::to_string),
-            })
-            .collect();
+        let listed = list_folders(s).await?;
         // Every server has an INBOX, so an empty list is one that failed.
         // Believing it would throw away all the mail kept here.
         if listed.is_empty() {
@@ -1408,6 +1713,10 @@ impl Worker {
         }
         let paths = self.plan.sync.clone();
         for path in &paths {
+            // Renamed or deleted from here since this began.
+            if !self.plan.has(path) {
+                continue;
+            }
             if !first && *path != self.plan.primary && !self.changed(s, path).await? {
                 continue;
             }
@@ -1548,6 +1857,10 @@ impl Worker {
                 // Let the UI's requests through between batches.
                 if !self.ops.is_empty() {
                     self.run_ops(s).await?;
+                    // Renamed or deleted: there's no more of it to fetch here.
+                    if !self.plan.has(path) {
+                        return Ok(());
+                    }
                     self.select(s, path).await?;
                 }
             }
@@ -2810,6 +3123,254 @@ mod tests {
         assert!(matches!(end, Err(Fail::No(_))), "it's said, and tried again later");
         assert!(keys.iter().all(|&k| w.cache.message(k).unwrap().is_some()), "the mail stays");
         assert!(!events.try_iter().any(|e| matches!(e, Event::Removed { .. })));
+    }
+
+    /// A worker for a server with a folder of yours, and what it lists.
+    fn folder_worker(more: &str) -> (Worker, UnboundedSender<Op>, Receiver<Event>, String) {
+        let (mut w, ops, events, _) = gmail_worker(0);
+        w.caps = Caps { mv: true, uidplus: true, ..Default::default() };
+        let have = [("", "INBOX"), ("\\Trash", "Trash"), ("\\Junk", "Junk"), ("", "Kiln")];
+        w.plan = build_plan(&listed(&have), false).0;
+        let lines: String = have.iter().map(|(a, p)| format!("* LIST ({a}) \"/\" \"{p}\"\r\n")).collect();
+        (w, ops, events, format!("{lines}{more}"))
+    }
+
+    /// How the job ended, as the UI is told.
+    fn outcome(events: &Receiver<Event>) -> Result<String, String> {
+        let of = |e| if let Event::FolderDone { result, .. } = e { Some(result) } else { None };
+        let mut all: Vec<_> = events.try_iter().filter_map(of).collect();
+        assert_eq!(all.len(), 1);
+        all.remove(0)
+    }
+
+    #[test]
+    fn a_folder_goes_only_once_its_mail_is_in_the_trash() {
+        let delete = || Op::Folder(Job::Delete { path: "Kiln".into() });
+        // Run it against a server where `search` answers each look inside.
+        let run = |more: &str, search: Vec<Option<&'static str>>| {
+            let (mut w, ops, events, list) = folder_worker(more);
+            ops.send(delete()).unwrap();
+            let mut search = search.into_iter();
+            let (got, _) = against(&mut w, move |c| match c {
+                c if c.starts_with("LIST") => Say::Ok(list.clone()),
+                "SELECT \"Kiln\"" => Say::Ok("* 3 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n".into()),
+                c if c.starts_with("UID SEARCH ALL") => match search.next().flatten() {
+                    Some(uids) => Say::Ok(format!("* SEARCH {uids}\r\n")),
+                    None => Say::No,
+                },
+                _ => Say::Ok(String::new()),
+            });
+            let what = |c: &String| c.starts_with("UID MOVE") || c.starts_with("DELETE");
+            (got.into_iter().filter(what).collect::<Vec<_>>(), outcome(&events))
+        };
+        // One more comes in while the first three move.
+        let (got, end) = run("", vec![Some("1 2 3"), Some("4"), Some("")]);
+        assert_eq!(got, ["UID MOVE 1:3 \"Trash\"", "UID MOVE 4 \"Trash\"", "DELETE \"Kiln\""]);
+        assert!(end.unwrap().contains("its 4 messages are in the Trash"));
+        // It won't say what's in it: that's not the same as empty.
+        let (got, end) = run("", vec![None]);
+        assert!(got.is_empty() && end.is_err());
+        let (got, end) = run("", vec![Some("1 2 3"), None]);
+        assert!(got == ["UID MOVE 1:3 \"Trash\""] && end.is_err(), "{got:?}");
+        // They say they moved, and haven't.
+        let (got, end) = run("", vec![Some("1 2 3"), Some("1 2 3")]);
+        assert!(!got.iter().any(|c| c.starts_with("DELETE")) && end.unwrap_err().contains("the folder stays"));
+        // One with others inside isn't touched.
+        let (got, end) = run("* LIST () \"/\" \"Kiln/Glazes\"\r\n", vec![Some("1 2 3"), Some("")]);
+        assert!(got.is_empty() && end.unwrap_err().contains("inside it"));
+        // Nor are the ones every account has.
+        for path in ["INBOX", "Trash", "Gone"] {
+            let (mut w, ops, events, list) = folder_worker("");
+            ops.send(Op::Folder(Job::Delete { path: path.into() })).unwrap();
+            let (got, _) =
+                against(&mut w, move |c| Say::Ok(if c.starts_with("LIST") { list.clone() } else { String::new() }));
+            assert!(outcome(&events).is_err() && !got.iter().any(|c| c.starts_with("DELETE")), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_goes_during_a_sync_is_left_out_of_it() {
+        let (mut w, ops, events, list) = folder_worker("");
+        ops.send(Op::Refresh).unwrap();
+        let (later, mut asked, mut gone) = (ops.clone(), false, false);
+        let (got, end) = against(&mut w, move |c| {
+            // Asked for while the inbox is being looked at.
+            if c == "SELECT \"INBOX\"" && !std::mem::replace(&mut asked, true) {
+                later.send(Op::Folder(Job::Delete { path: "Kiln".into() })).unwrap();
+            }
+            gone |= c.starts_with("DELETE");
+            match c {
+                c if c.starts_with("LIST") && gone => Say::Ok(list.replace("* LIST () \"/\" \"Kiln\"\r\n", "")),
+                c if c.starts_with("LIST") => Say::Ok(list.clone()),
+                c if gone && (c.starts_with("SELECT \"Kiln") || c.starts_with("STATUS \"Kiln")) => Say::No,
+                _ => Say::Ok(String::new()),
+            }
+        });
+        end.unwrap();
+        assert!(outcome(&events).is_ok());
+        let after = got.iter().skip_while(|c| !c.starts_with("DELETE")).filter(|c| c.contains("Kiln")).count();
+        assert_eq!(after, 2, "deleted, and unsubscribed from: {got:?}");
+    }
+
+    #[test]
+    fn emptying_deletes_what_was_counted_and_nothing_else() {
+        let run = |uidplus: bool, uidvalidity: u32, marked: &'static str| {
+            let (mut w, ops, events, list) = folder_worker("");
+            w.caps.uidplus = uidplus;
+            let counted = Counted { uids: vec![1, 2, 3, 7], uidvalidity };
+            ops.send(Op::Folder(Job::Empty { path: "Trash".into(), counted })).unwrap();
+            let (got, _) = against(&mut w, move |c| {
+                Say::Ok(match c {
+                    c if c.starts_with("LIST") => list.clone(),
+                    "SELECT \"Trash\"" => "* 4 EXISTS\r\n* OK [UIDVALIDITY 5] ok\r\n".into(),
+                    // 7 is gone already; 9 came in after the count.
+                    "UID SEARCH ALL" => "* SEARCH 1 2 3 9\r\n".into(),
+                    "UID SEARCH DELETED" => format!("* SEARCH {marked}\r\n"),
+                    _ => String::new(),
+                })
+            });
+            let what = |c: &String| c.contains("STORE") || c.contains("EXPUNGE");
+            (got.into_iter().filter(what).collect::<Vec<_>>(), outcome(&events))
+        };
+        let (got, end) = run(true, 5, "");
+        assert_eq!(got, ["UID STORE 1:3 +FLAGS.SILENT (\\Deleted)", "UID EXPUNGE 1:3"]);
+        assert!(end.unwrap().contains("still there"));
+        // Numbered afresh: those are other messages now.
+        let (got, end) = run(true, 6, "");
+        assert!(got.is_empty() && end.unwrap_err().contains("nothing was deleted"));
+        // A server that deletes all that's marked, and something else is.
+        let (got, end) = run(false, 5, "9");
+        assert!(got.is_empty() && end.is_err(), "{got:?}");
+        assert_eq!(run(false, 5, "2").0, ["UID STORE 1:3 +FLAGS.SILENT (\\Deleted)", "EXPUNGE"]);
+    }
+
+    #[test]
+    fn folders_are_named_the_servers_way() {
+        let list = |paths: &[&str], separator: &str| -> Vec<Listed> {
+            let of = |p: &&str| Listed { path: p.to_string(), attrs: vec![], delim: Some(separator.into()) };
+            paths.iter().map(of).collect()
+        };
+        assert_eq!(layout_of(&list(&["INBOX", "INBOX.Sent", "INBOX.Kiln"], ".")), (".".into(), "INBOX.".into()));
+        assert_eq!(layout_of(&list(&["INBOX", "INBOX/Kiln", "Sent"], "/")), ("/".into(), String::new()));
+        assert_eq!(layout_of(&list(&["INBOX"], "/")), ("/".into(), String::new()));
+        let l = &list(&["Kiln.Glazes"], ".")[0];
+        assert_eq!((inside(l, "Kiln"), inside(l, "Kil"), inside(l, "Kiln.Glazes")), (Some(".Glazes"), None, None));
+    }
+
+    /// Folders and searching on a real server, as `real_server` has it.
+    #[test]
+    #[ignore]
+    fn real_folders() {
+        let Ok(server) = std::env::var("TUIMAIL_IMAP_TEST") else { return };
+        let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("tuimail-folders-{}", std::process::id()));
+        // SAFETY: as in real_server.
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &tmp) };
+        let user = format!("folders{}@localhost", std::process::id());
+        let cfg = AccountConfig {
+            address: user.clone(),
+            provider: Some("imap".into()),
+            imap: Some(server),
+            ca_file: std::env::var("TUIMAIL_IMAP_CA").ok(),
+            ..Default::default()
+        };
+        let account = Account::from_config(&cfg).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let count = |path: &str| -> Option<u32> {
+            rt.block_on(async {
+                let mut s = session(&account, "testpass").await;
+                let n = s.examine(path).await.ok().map(|m| m.exists);
+                let _ = s.logout().await;
+                n
+            })
+        };
+        rt.block_on(async {
+            let mut s = session(&account, "testpass").await;
+            for m in ["Drafts", "Sent", "Trash", "Junk", "Pots", "Pots/Big"] {
+                let _ = s.create(m).await;
+            }
+            for (to, n, text) in
+                [("Pots", 1, "Glaze olá"), ("Pots", 2, "Plain"), ("Pots/Big", 3, "Olá again"), ("Trash", 4, "Old")]
+            {
+                let raw = seed("A pot", text, "ann@example.org", &format!("<p{n}@example.org>"), "", false);
+                s.append(to, Some("()"), None, raw).await.unwrap();
+            }
+            let _ = s.logout().await;
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = spawn(0, account.clone(), Secret::Password("testpass".into()), tx);
+        wait(&rx, 60, "idle", |e| matches!(e, Event::State { state: State::Idle, .. }));
+        let cache = Cache::open(&tmp.join("tuimail").join("mail.sqlite")).unwrap();
+        let has = |path: &str| cache.uids(&user, path).unwrap().len();
+        assert_eq!((has("Pots"), has("Pots/Big")), (2, 1));
+        let done = |job: Job| {
+            h.send(Op::Folder(job));
+            match wait(&rx, 30, "the job", |e| matches!(e, Event::FolderDone { .. })) {
+                Event::FolderDone { result, .. } => result,
+                _ => unreachable!(),
+            }
+        };
+        let counted = |path: &str| {
+            h.send(Op::Folder(Job::Count { path: path.into() }));
+            match wait(&rx, 30, "the count", |e| matches!(e, Event::Counted { .. })) {
+                Event::Counted { result, .. } => result,
+                _ => unreachable!(),
+            }
+        };
+        // The server's own search, in words that aren't ASCII.
+        let search = |words: &[&str]| {
+            h.send(Op::Search { id: 1, words: words.iter().map(|w| w.to_string()).collect(), bins: false, left: None });
+            let mut all = Vec::new();
+            loop {
+                let Event::Found { keys, done, error, .. } =
+                    wait(&rx, 30, "an answer", |e| matches!(e, Event::Found { .. }))
+                else {
+                    unreachable!()
+                };
+                assert_eq!(error, None);
+                all.extend(keys);
+                if done {
+                    return all.len();
+                }
+            }
+        };
+        assert_eq!((search(&["glaze"]), search(&["olá"]), search(&["pot", "olá"]), search(&["kaolin"])), (1, 2, 2, 0));
+
+        done(Job::New { name: "Entwürfe & co/Più".into() }).unwrap();
+        assert_eq!(count("Entw&APw-rfe &- co/Pi&APk-"), Some(0));
+        assert!(done(Job::New { name: "Pots".into() }).is_err(), "there's one");
+        // Renamed, with the one inside it; the mail here is the same mail.
+        let before: HashSet<i64> = cache.uids(&user, "Pots").unwrap().iter().map(|u| u.1).collect();
+        done(Job::Rename { path: "Pots".into(), name: "Töpfe".into() }).unwrap();
+        wait(&rx, 30, "idle", |e| matches!(e, Event::State { state: State::Idle, .. }));
+        let after: HashSet<i64> = cache.uids(&user, "T&APY-pfe").unwrap().iter().map(|u| u.1).collect();
+        assert_eq!((before, has("T&APY-pfe/Big")), (after, 1));
+        assert_eq!((count("Pots"), count("T&APY-pfe"), count("T&APY-pfe/Big")), (None, Some(2), Some(1)));
+        // Not while there's one inside it; then its mail goes to the Trash.
+        assert!(counted("T&APY-pfe").is_err() && done(Job::Delete { path: "T&APY-pfe".into() }).is_err());
+        assert_eq!(count("T&APY-pfe"), Some(2));
+        assert_eq!(counted("T&APY-pfe/Big").unwrap().uids.len(), 1);
+        done(Job::Delete { path: "T&APY-pfe/Big".into() }).unwrap();
+        done(Job::Delete { path: "T&APY-pfe".into() }).unwrap();
+        assert_eq!((count("T&APY-pfe"), count("Trash")), (None, Some(4)));
+        // Emptied: what was counted, not what came in since.
+        let mine = counted("Trash").unwrap();
+        assert_eq!(mine.uids.len(), 4);
+        rt.block_on(async {
+            let mut s = session(&account, "testpass").await;
+            let raw = seed("Late", "Late", "ann@example.org", "<p9@example.org>", "", false);
+            s.append("Trash", Some("()"), None, raw).await.unwrap();
+            let _ = s.logout().await;
+        });
+        let stale = Counted { uidvalidity: mine.uidvalidity.wrapping_add(1), ..mine.clone() };
+        assert!(done(Job::Empty { path: "Trash".into(), counted: stale }).is_err());
+        assert_eq!(count("Trash"), Some(5));
+        eprintln!("{}", done(Job::Empty { path: "Trash".into(), counted: mine }).unwrap());
+        assert_eq!(count("Trash"), Some(1));
+        wait(&rx, 30, "idle", |e| matches!(e, Event::State { state: State::Idle, .. }));
+        assert_eq!(has("Trash"), 1, "the late one");
+        h.send(Op::Stop);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

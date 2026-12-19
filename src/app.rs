@@ -179,6 +179,10 @@ const SECTIONS: &[(&str, &[Action])] = &[
         ],
     ),
     ("View", &[Action::ToggleThreads, Action::ToggleSidebar, Action::NextTheme, Action::NextIcons, Action::NextDepth]),
+    (
+        "Manage folders",
+        &[Action::NewFolder, Action::RenameFolder, Action::DeleteFolder, Action::EmptyTrash, Action::EmptySpam],
+    ),
     ("Accounts", &[Action::Sync, Action::AddAccount, Action::AccountSettings, Action::SignIn, Action::RemoveAccount]),
     ("PGP", &[Action::PgpKeys, Action::MakeKey, Action::ImportKey, Action::ExportKey, Action::BackupKey]),
     ("tuimail", &[Action::Help, Action::About, Action::Quit]),
@@ -241,6 +245,8 @@ pub enum Overlay {
     Account(Box<crate::addaccount::AccountForm>),
     Ask(Box<crate::crypt::Ask>),
     Confirm(Box<crate::lists::Confirm>),
+    /// A name for a folder.
+    FolderName(Box<crate::folders::NameForm>),
     AccountSettings(Box<crate::accounts::Settings>),
     Keys(crate::crypt::KeyList),
     /// Every header of a message.
@@ -1144,6 +1150,11 @@ impl App {
             Action::Unsubscribe => self.ask_unsubscribe(),
             Action::StopWaiting => self.stop_waiting(),
             Action::SearchServer => self.ask_server(),
+            Action::NewFolder => self.ask_new_folder(),
+            Action::RenameFolder => self.ask_rename_folder(),
+            Action::DeleteFolder => self.ask_delete_folder(),
+            Action::EmptyTrash => self.ask_empty(Role::Trash),
+            Action::EmptySpam => self.ask_empty(Role::Spam),
             Action::AccountSettings => self.open_account_settings(),
             Action::PgpKeys => self.open_keys(),
             Action::OpenText => self.open_text(),
@@ -1298,6 +1309,9 @@ impl App {
             Action::Unsubscribe => here.is_some_and(|m| m.unsubscribe().is_some()),
             Action::StopWaiting => self.can_stop_waiting(),
             Action::SearchServer => self.can_ask_server(),
+            Action::RenameFolder | Action::DeleteFolder => self.can_change_folder(),
+            Action::EmptyTrash => self.can_empty(Role::Trash),
+            Action::EmptySpam => self.can_empty(Role::Spam),
             // The demo's made-up accounts can't be taken out.
             Action::RemoveAccount => self.live.is_some(),
             Action::OpenText => here.is_some_and(|m| !m.body.is_empty()),
@@ -2221,6 +2235,10 @@ impl App {
             Some(Overlay::Help(_) | Overlay::About) => {}
             Some(Overlay::Account(_)) => self.paste_account(text),
             Some(Overlay::Ask(a)) => a.input.insert_str(text.trim()),
+            Some(Overlay::FolderName(f)) => {
+                f.input.insert_str(text.trim());
+                f.error = None;
+            }
             None => {
                 if let Some(c) = self.compose.as_deref_mut() {
                     c.paste(text, &self.contacts);
@@ -2277,6 +2295,7 @@ impl App {
             Overlay::Headers(_) => self.key_headers(ev),
             Overlay::Account(_) => self.key_account(ev),
             Overlay::Ask(_) => self.key_ask(ev),
+            Overlay::FolderName(_) => self.key_folder_name(ev),
             Overlay::Confirm(_) => self.key_confirm(ev),
             Overlay::AccountSettings(_) => self.key_account_settings(ev),
             Overlay::Keys(_) => self.key_keys(ev),
@@ -2937,7 +2956,7 @@ pub(crate) mod tests {
         };
         let mut a = app();
         let all = headings(&a, "");
-        assert_eq!(all[..7], ["Write", "Organise", "Read", "View", "Accounts", "PGP", "tuimail"]);
+        assert_eq!(all[..8], ["Write", "Organise", "Read", "View", "Manage folders", "Accounts", "PGP", "tuimail"]);
         // Each heading comes once.
         assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len());
         // Typing ranks actions together, whatever their section.

@@ -54,6 +54,8 @@ pub struct Live {
     pub gone: HashSet<i64>,
     /// Last full-text search: the words and what matched.
     pub fts: Option<(Vec<String>, HashSet<i64>)>,
+    /// Accounts with something being done to a folder.
+    pub folder_jobs: HashSet<usize>,
     /// The last search put to the servers too.
     pub asked: Option<crate::serversearch::Asked>,
     /// Each account's folders, as the server listed them.
@@ -202,6 +204,7 @@ impl Live {
             gone: HashSet::new(),
             fts: None,
             asked: None,
+            folder_jobs: HashSet::new(),
             folders: Vec::new(),
             told: HashSet::new(),
             synced: Vec::new(),
@@ -280,6 +283,7 @@ impl Live {
             gone: HashSet::new(),
             fts: None,
             asked: None,
+            folder_jobs: HashSet::new(),
             folders: Vec::new(),
             told: HashSet::new(),
             synced: Vec::new(),
@@ -346,7 +350,17 @@ impl Live {
     pub fn start_with(&mut self, i: usize, secret: sync::Secret) {
         let a = self.accounts[i].clone();
         self.handles[i] = Some(sync::spawn(i, a, secret, self.tx.clone()));
+        self.forget_asked_of(i);
         self.send_unsent(i);
+    }
+
+    /// Don't wait for what an account's last worker was asked and won't
+    /// answer now.
+    fn forget_asked_of(&mut self, i: usize) {
+        self.folder_jobs.remove(&i);
+        if let Some(a) = self.asked.as_mut() {
+            a.give_up_on(i);
+        }
     }
 
     /// Give an account's new worker the changes no worker finished.
@@ -678,6 +692,12 @@ impl App {
                     }
                 }
                 Event::Headers { key, result } => self.on_headers(key, result),
+                Event::Renamed { account, from, to } => {
+                    self.on_renamed(account, &from, &to);
+                    rebuild = true;
+                }
+                Event::Counted { account, path, result } => self.on_counted(account, &path, result),
+                Event::FolderDone { account, result } => self.on_folder_done(account, result),
                 Event::Found { account, id, keys, done, error } => self.on_found(account, id, keys, done, error),
                 Event::Attachment { key, section, result, purpose } => match purpose {
                     Purpose::Keep => self.on_kept(key, &section, result),
@@ -1346,6 +1366,105 @@ pub(crate) mod tests {
         assert!(got.try_recv().is_err(), "nothing to ask the server");
         let shown = render_text(&mut app, 100, 30);
         assert!(shown.contains("In-Reply-To: <m1@example.org>") && shown.contains("User-Agent: tuimail"), "{shown}");
+    }
+
+    #[test]
+    fn deleting_waits_for_the_servers_count() {
+        use crate::app::Overlay;
+        use crate::folders::{Counted, Job};
+        use crate::keys::Action;
+        use crate::ui::tests::render_text;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let (mut app, tx) = live_app();
+        let (ops, mut got) = tokio::sync::mpsc::unbounded_channel();
+        app.live.as_mut().unwrap().handles[0] = Some(sync::Handle { ops, mail: None, thread: None });
+        let folder = |path: &str, role: &str| FolderRow {
+            path: path.into(),
+            name: path.into(),
+            role: role.into(),
+            ..Default::default()
+        };
+        let folders = vec![folder("INBOX", "inbox"), folder("Trash", "trash"), folder("Kiln", "folder")];
+        tx.send(Event::Folders { account: 0, folders }).unwrap();
+        tx.send(Event::Rows { account: 0, rows: vec![row(1, 10, "folder", "Kiln", "One")] }).unwrap();
+        app.pump();
+        let mut jobs = move || {
+            std::iter::from_fn(|| got.try_recv().ok())
+                .filter_map(|o| if let Op::Folder(j) = o { Some(j) } else { None })
+                .collect::<Vec<_>>()
+        };
+        let press = |app: &mut App, code| app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        let at = |app: &App, path: &str| app.store.folders.iter().position(|f| f.path == path).unwrap();
+        app.select_folder(at(&app, "INBOX"));
+        assert!(
+            !app.offered(Action::DeleteFolder) && !app.offered(Action::RenameFolder) && app.offered(Action::EmptyTrash)
+        );
+        assert!(!app.offered(Action::EmptySpam), "it has none");
+
+        app.run(Action::EmptyTrash);
+        assert_eq!(jobs(), [Job::Count { path: "Trash".into() }]);
+        press(&mut app, KeyCode::Enter);
+        assert!(jobs().is_empty() && matches!(app.overlay, Some(Overlay::Confirm(_))), "nothing to say yes to yet");
+        let counted = Counted { uids: vec![4, 5], uidvalidity: 7 };
+        let count = |path: &str, c: &Counted| Event::Counted { account: 0, path: path.into(), result: Ok(c.clone()) };
+        tx.send(count("Trash", &counted)).unwrap();
+        app.pump();
+        let shown = render_text(&mut app, 100, 30);
+        assert!(
+            shown.contains("2 messages, by the server's count") && shown.contains("Enter delete 2 messages"),
+            "{shown}"
+        );
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(jobs(), [Job::Empty { path: "Trash".into(), counted: counted.clone() }]);
+        // One thing at a time; then what became of it.
+        app.run(Action::EmptyTrash);
+        assert!(jobs().is_empty() && app.overlay.is_none());
+        tx.send(Event::FolderDone { account: 0, result: Ok("Trash is empty · 2 messages deleted".into()) }).unwrap();
+        app.pump();
+        assert!(render_text(&mut app, 100, 30).contains("Trash is empty"));
+
+        // Closed before the count came: nothing opens by itself.
+        app.select_folder(at(&app, "Kiln"));
+        app.run(Action::DeleteFolder);
+        press(&mut app, KeyCode::Esc);
+        tx.send(count("Kiln", &counted)).unwrap();
+        app.pump();
+        assert!(app.overlay.is_none() && jobs() == [Job::Count { path: "Kiln".into() }]);
+
+        // Another name, without leaving it.
+        app.run(Action::RenameFolder);
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Enter);
+        assert!(jobs().is_empty() && render_text(&mut app, 100, 30).contains("a name on each side of /"));
+        press(&mut app, KeyCode::Backspace);
+        press(&mut app, KeyCode::Char('s'));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(jobs(), [Job::Rename { path: "Kiln".into(), name: "Kilns".into() }]);
+        tx.send(Event::Renamed { account: 0, from: "Kiln".into(), to: "Kilns".into() }).unwrap();
+        let folders = vec![folder("INBOX", "inbox"), folder("Trash", "trash"), folder("Kilns", "folder")];
+        tx.send(Event::Folders { account: 0, folders }).unwrap();
+        tx.send(Event::FolderDone { account: 0, result: Ok("Kiln is now Kilns".into()) }).unwrap();
+        app.pump();
+        assert_eq!((app.store.folders[app.folder].path.as_str(), app.msg_ids().len()), ("Kilns", 1));
+        // A name that's taken, whatever its capitals.
+        app.run(Action::NewFolder);
+        "kilns".chars().for_each(|c| press(&mut app, KeyCode::Char(c)));
+        press(&mut app, KeyCode::Enter);
+        assert!(jobs().is_empty() && render_text(&mut app, 100, 30).contains("There's a kilns already"));
+        press(&mut app, KeyCode::Esc);
+        // A new connection doesn't answer for the last one.
+        app.run(Action::EmptyTrash);
+        app.overlay = None;
+        app.live.as_mut().unwrap().forget_asked_of(0);
+        app.run(Action::EmptyTrash);
+        assert_eq!(jobs().len(), 2);
+        app.overlay = None;
+        app.live.as_mut().unwrap().forget_asked_of(0);
+        // Offline, nothing is begun.
+        tx.send(Event::State { account: 0, state: State::Offline("no route".into()) }).unwrap();
+        app.pump();
+        app.run(Action::DeleteFolder);
+        assert!(jobs().is_empty() && app.overlay.is_none());
     }
 
     #[test]

@@ -429,6 +429,33 @@ pub fn utf7_decode(s: &str) -> String {
     out
 }
 
+/// A mailbox name in IMAP's modified UTF-7.
+pub fn utf7_encode(s: &str) -> String {
+    let mut out = String::new();
+    let mut other = String::new();
+    let flush = |other: &mut String, out: &mut String| {
+        if !other.is_empty() {
+            let bytes: Vec<u8> = other.encode_utf16().flat_map(u16::to_be_bytes).collect();
+            let text = base64_encode(&bytes);
+            out.push_str(&format!("&{}-", text.trim_end_matches('=').replace('/', ",")));
+            other.clear();
+        }
+    };
+    for c in s.chars() {
+        if !matches!(c, ' '..='~') {
+            other.push(c);
+            continue;
+        }
+        flush(&mut other, &mut out);
+        out.push(c);
+        if c == '&' {
+            out.push('-');
+        }
+    }
+    flush(&mut other, &mut out);
+    out
+}
+
 // ── writing ─────────────────────────────────────────────────────────────
 
 /// A message to write out: a draft for the server's Drafts folder, or (in
@@ -749,6 +776,10 @@ mod tests {
         assert_eq!(quoted_printable(b"caf=C3=A9 =\r\nau lait"), "café au lait".as_bytes());
         assert_eq!(utf7_decode("Entw&APw-rfe"), "Entwürfe");
         assert_eq!(utf7_decode("A&-B"), "A&B");
+        for name in ["Entwürfe", "A&B", "日本語/メール", "a 🏺 b", "ü&ü", "plain"] {
+            let sent = utf7_encode(name);
+            assert!(sent.is_ascii() && utf7_decode(&sent) == name, "{name}: {sent}");
+        }
         assert_eq!(decode_2231("utf-8''na%C3%AFve.pdf"), "naïve.pdf");
         let p = Part {
             kind: 'p',

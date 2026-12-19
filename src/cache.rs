@@ -397,6 +397,21 @@ impl Cache {
         Ok(gone)
     }
 
+    /// A mailbox has another name on the server: its mail stays. Anything
+    /// kept under the new name was another mailbox's, long gone; the ids of
+    /// its messages are returned.
+    pub fn rename_mailbox(&self, account: &str, from: &str, to: &str) -> rusqlite::Result<Vec<i64>> {
+        let gone = self.clear_mailbox(account, to)?;
+        self.conn.execute("DELETE FROM folders WHERE account = ?1 AND path = ?2", params![account, to])?;
+        for sql in [
+            "UPDATE folders SET path = ?3 WHERE account = ?1 AND path = ?2",
+            "UPDATE messages SET mailbox = ?3 WHERE account = ?1 AND mailbox = ?2",
+        ] {
+            self.conn.execute(sql, params![account, from, to])?;
+        }
+        Ok(gone)
+    }
+
     pub fn set_folder_state(&self, account: &str, f: &FolderRow) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE folders SET uidvalidity = ?3, uidnext = ?4, modseq = ?5, count = ?6 WHERE account = ?1 AND path = ?2",

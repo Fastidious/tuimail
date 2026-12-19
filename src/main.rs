@@ -16,6 +16,7 @@ mod crypt;
 mod data;
 mod editor;
 mod flowed;
+mod folders;
 #[cfg(test)]
 mod fuzz;
 mod fuzzy;

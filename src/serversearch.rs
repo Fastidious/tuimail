@@ -23,6 +23,13 @@ pub struct Asked {
     failed: bool,
 }
 
+impl Asked {
+    /// An account that won't answer any more; it can be asked again.
+    pub fn give_up_on(&mut self, account: usize) {
+        self.failed |= self.looking.remove(&account);
+    }
+}
+
 impl crate::live::Live {
     /// Another search: what the last one's words found isn't for it. What
     /// still comes for that one is told apart by its number.
