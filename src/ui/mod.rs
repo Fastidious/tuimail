@@ -719,6 +719,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn your_own_mail_has_your_initials() {
+        for full in [false, true] {
+            let mut a = app(0, IconSet::Unicode, Depth::True, false);
+            a.full_header = full;
+            let id = a.sel.unwrap();
+            let account = a.store.messages[id].account;
+            let address = a.store.accounts[account].address.clone();
+            a.store.messages[id].mine = true;
+            a.store.messages[id].from = crate::data::Addr::new("Sam Rivera", &address);
+            // The list and the header both call you You, with the initials
+            // of the name it was sent with, or of the account's if it has one.
+            let text = render_text(&mut a, 140, 40);
+            assert_eq!(text.matches(" SR  You ").count(), 2, "{text}");
+            a.store.accounts[account].from_name = "Ada Lindqvist".into();
+            let text = render_text(&mut a, 140, 40);
+            assert_eq!(text.matches(" AL  You ").count(), 2, "{text}");
+            assert!(!text.contains(" YO "), "{text}");
+        }
+    }
+
+    #[test]
     fn wide_and_right_to_left_text_keeps_the_columns() {
         let mut a = app(0, IconSet::Unicode, Depth::True, false);
         let odd = [

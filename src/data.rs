@@ -472,6 +472,13 @@ impl Store {
         }
     }
 
+    /// Your name on a message of yours, for its initials: the account's, or
+    /// the one it was sent with.
+    pub fn my_name<'a>(&'a self, m: &'a Message) -> &'a str {
+        let names = [self.accounts[m.account].from_name.trim(), m.from.name.trim()];
+        names.into_iter().find(|n| !n.is_empty()).unwrap_or("You")
+    }
+
     pub fn next_thread(&self) -> usize {
         self.messages.iter().map(|m| m.thread).max().unwrap_or(0) + 1
     }

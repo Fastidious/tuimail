@@ -396,7 +396,8 @@ fn short_header(
     let mine = m.is_mine();
     let name = if mine { "You".to_string() } else { m.from.short().to_string() };
     let key = if mine { acct.address.to_string() } else { m.from.addr.clone() };
-    let pill = s(format!(" {} ", fmt::initials(&name)), pill_style(p, mine, &key));
+    let pill = fmt::initials(if mine { st.my_name(m) } else { &name });
+    let pill = s(format!(" {pill} "), pill_style(p, mine, &key));
     let addr = if m.from.name.is_empty() { String::new() } else { m.from.addr.clone() };
     doc.push(sender_line(pill, &name, &addr, &m.date, cw_u, p));
     gap(doc);
@@ -507,7 +508,7 @@ fn full_header(
     let mine = m.is_mine();
     let name = if mine { "You".to_string() } else { m.from.short().to_string() };
     let key = if mine { acct.address.to_string() } else { m.from.addr.clone() };
-    let pill = format!(" {} ", fmt::initials(&name));
+    let pill = format!(" {} ", fmt::initials(if mine { st.my_name(m) } else { &name }));
     let addr = if m.from.name.is_empty() { String::new() } else { m.from.addr.clone() };
     let left_w = fmt::width(&pill) + 1 + fmt::width(&name) + 2 + fmt::width(&addr);
     let (date, fits) = header_date(&m.date, (cw as usize).saturating_sub(left_w + 2));
