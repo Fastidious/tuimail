@@ -29,10 +29,10 @@ pub fn status(buf: &mut Buffer, r: Rect, app: &App, theme: &Theme, g: &Glyphs) {
     let shown = fmt::fit(&summary, room as usize);
     x = paint::put(buf, r, x + 1, r.y, &shown, fg(if warn { p.flag } else { p.dim }));
     let view = match app.view {
-        View::Flat => "flat",
-        View::Threaded => "threaded",
+        View::Flat => "Flat view",
+        View::Threaded => "Threaded view",
     };
-    x = paint::put(buf, r, x + 3, r.y, view, italic(p.faint));
+    x = paint::put(buf, r, x + 3, r.y, view, fg(p.faint));
     // A selection of several, while there is one.
     if !app.marked.is_empty() {
         let n = app.marked.len();

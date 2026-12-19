@@ -65,7 +65,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
     } else if app.search.is_none() {
         let unread = st.unread_in(folder);
         let (s, style) =
-            if unread > 0 { (format!("{unread} unread"), fg(p.dim)) } else { ("all read".into(), italic(p.faint)) };
+            if unread > 0 { (format!("{unread} unread"), fg(p.dim)) } else { ("All read".into(), fg(p.faint)) };
         paint::put_right(buf, area, right, ty, &s, style);
     }
 
