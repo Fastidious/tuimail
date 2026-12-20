@@ -128,6 +128,26 @@ fn update(m: &mut Message, row: &MessageRow) {
     m.deleted = false;
 }
 
+/// The message sent from here that a server's copy with another Message-ID
+/// is of: to the same people, with the same subject, and the nearest in
+/// time. Within a day, as it may have waited to go.
+fn sent_as(messages: &[Message], account: usize, row: &MessageRow) -> Option<usize> {
+    let people = |to: &[data::Addr], cc: &[data::Addr]| {
+        let mut all: Vec<String> = to.iter().chain(cc).map(|a| a.addr.to_lowercase()).collect();
+        all.sort();
+        all
+    };
+    let whom = people(&row.to, &row.cc);
+    messages
+        .iter()
+        .filter(|m| m.key == 0 && m.account == account && m.folder == Role::Sent)
+        .filter(|m| m.subject.split_whitespace().eq(row.subject.split_whitespace()) && people(&m.to, &m.cc) == whom)
+        .map(|m| ((m.date.timestamp() - row.date).abs(), m.id))
+        .filter(|(apart, _)| *apart < 86_400)
+        .min()
+        .map(|(_, id)| id)
+}
+
 pub fn folders_of(account: usize, rows: &[FolderRow]) -> Vec<Folder> {
     let rank = |r: Role| match r {
         Role::Inbox => 0,
@@ -835,12 +855,21 @@ impl App {
                         m.key == 0 && m.account == account && m.folder == role && m.message_id == row.message_id
                     })
                 })
-                .flatten();
+                .flatten()
+                .or_else(|| {
+                    let renamed = role == Role::Sent && live.accounts[account].provider.renames_sent();
+                    renamed.then(|| sent_as(&self.store.messages, account, &row)).flatten()
+                });
             if let Some(id) = local {
                 let m = &mut self.store.messages[id];
                 let deleted = m.deleted;
                 update(m, &row);
                 m.deleted = deleted;
+                if m.message_id != row.message_id {
+                    // Answers will name the server's.
+                    m.message_id = row.message_id.clone();
+                    added = true;
+                }
                 live.index.insert(row.id, id);
                 continue;
             }
@@ -1663,6 +1692,69 @@ pub(crate) mod tests {
         app.pump();
         assert_eq!(app.store.messages[msg].key, 9);
         assert_eq!(app.store.messages.iter().filter(|m| m.subject == "Re: Kiln" && !m.deleted).count(), 1);
+    }
+
+    #[test]
+    fn mail_sent_by_outlook_shows_once() {
+        use crate::keys::Action;
+        let (mut app, tx) = live_app();
+        app.live.as_mut().unwrap().accounts[0].provider = Provider::Outlook;
+        app.settings.send_delay = Duration::ZERO;
+        let folders = vec![
+            FolderRow { path: "INBOX".into(), name: "Inbox".into(), role: "inbox".into(), ..Default::default() },
+            FolderRow { path: "Sent".into(), name: "Sent".into(), role: "sent".into(), ..Default::default() },
+        ];
+        tx.send(Event::Folders { account: 0, folders }).unwrap();
+        tx.send(Event::Rows { account: 0, rows: vec![row(1, 10, "inbox", "INBOX", "Kiln")] }).unwrap();
+        app.pump();
+        let original = app.store.messages.iter().position(|m| m.key == 1).unwrap();
+        app.store.messages[original].body_state = BodyState::Ready;
+        let send = |app: &mut App| {
+            app.select_folder(0);
+            app.select_id(original);
+            app.run(Action::Reply);
+            app.compose.as_mut().unwrap().body = crate::editor::TextArea::new("Thursday it is.");
+            app.run(Action::Send);
+            let q = &app.live.as_ref().unwrap().queue[0];
+            let (id, msg) = (q.item.id.clone(), q.msg);
+            tx.send(Event::Sent { account: 0, id: id.clone(), result: Ok(()) }).unwrap();
+            tx.send(Event::Filed { id, error: None }).unwrap();
+            app.pump();
+            msg
+        };
+        // Microsoft's copy has an ID of Microsoft's, and is otherwise the same.
+        let copy = |app: &App, msg: usize, key: i64| {
+            let m = &app.store.messages[msg];
+            let mut r = row(key, key as u32, "sent", "Sent", &m.subject);
+            r.message_id = format!("<{key}@namprd05.prod.outlook.com>");
+            (r.from, r.to, r.date) = (m.from.clone(), m.to.clone(), m.date.timestamp() - 15);
+            r
+        };
+        let shown = |app: &App| app.store.messages.iter().filter(|m| m.folder == Role::Sent && !m.deleted).count();
+        let first = send(&mut app);
+        // Mail like it that isn't it: to somebody else, or from long ago.
+        let (mut other, mut old) = (copy(&app, first, 20), copy(&app, first, 21));
+        other.to = vec![data::Addr::new("", "bo@example.net")];
+        old.date -= 30 * 86400;
+        tx.send(Event::Rows { account: 0, rows: vec![other, old] }).unwrap();
+        app.pump();
+        assert_eq!((app.store.messages[first].key, shown(&app)), (0, 3));
+        tx.send(Event::Rows { account: 0, rows: vec![copy(&app, first, 22)] }).unwrap();
+        app.pump();
+        assert_eq!((app.store.messages[first].key, shown(&app)), (22, 3), "the server's copy takes the place of ours");
+        // The same again is another message, with its own copy.
+        let second = send(&mut app);
+        assert_eq!(shown(&app), 4);
+        tx.send(Event::Rows { account: 0, rows: vec![copy(&app, second, 23)] }).unwrap();
+        app.pump();
+        assert_eq!((app.store.messages[second].key, shown(&app)), (23, 4));
+        // An answer names Microsoft's ID, and joins the conversation.
+        let mut answer = row(24, 24, "inbox", "INBOX", "Re: Kiln");
+        answer.in_reply_to = "<22@namprd05.prod.outlook.com>".into();
+        tx.send(Event::Rows { account: 0, rows: vec![answer] }).unwrap();
+        app.pump();
+        let answer = app.store.messages.iter().find(|m| m.key == 24).unwrap();
+        assert_eq!((answer.parent, answer.thread), (Some(first), app.store.messages[first].thread));
     }
 
     #[test]

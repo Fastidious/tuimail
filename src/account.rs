@@ -82,6 +82,12 @@ impl Provider {
         matches!(self, Provider::Gmail | Provider::Outlook)
     }
 
+    /// Whether the server gives what you send a Message-ID of its own, so
+    /// its copy in Sent can't be told by the one it was sent with.
+    pub fn renames_sent(self) -> bool {
+        self == Provider::Outlook
+    }
+
     /// Where to make an app password.
     pub fn password_help(self) -> &'static str {
         match self {
