@@ -180,14 +180,16 @@ fn join_addrs(list: &[Addr]) -> String {
     list.iter().map(|a| format!("{}{UNIT}{}", a.name, a.addr)).collect::<Vec<_>>().join(&SEP.to_string())
 }
 
+/// Read as they'd be from the message: rows kept by older versions have
+/// them as they were written.
 fn split_addrs(s: &str) -> Vec<Addr> {
     if s.is_empty() {
         return Vec::new();
     }
     s.split(SEP)
         .map(|p| match p.split_once(UNIT) {
-            Some((n, a)) => Addr { name: n.into(), addr: a.into() },
-            None => Addr { name: String::new(), addr: p.into() },
+            Some((n, a)) => Addr::written(n, a),
+            None => Addr::written("", p),
         })
         .collect()
 }
@@ -835,6 +837,13 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn addresses_kept_with_quotes_are_read_without() {
+        let kept = format!("'bo@example.net'{UNIT}'bo@example.net'{SEP}Cy{UNIT}cy@example.net{SEP}di@example.net");
+        let read: Vec<String> = split_addrs(&kept).iter().map(Addr::full).collect();
+        assert_eq!(read, ["bo@example.net", "Cy <cy@example.net>", "di@example.net"]);
+    }
 
     #[test]
     fn older_caches_learn_where_replies_go() {

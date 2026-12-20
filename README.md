@@ -440,7 +440,8 @@ asks for it (Reply-To), or else to its sender.
 - If Alt types accented letters, as on a Mac where Option isn't set to be
   Meta, *Select text* and *Copy what's selected* are in **Ctrl+X**, or give
   them other keys (`select_text` and `copy_text` in `[keys]`).
-- Recipients complete from people you've written to or heard from.
+- Recipients complete from people you've written to or heard from, and then
+  from your own addresses.
 - **F7** goes to the next misspelt word; see [Spelling](#spelling).
 
 ### Spelling

@@ -647,6 +647,8 @@ impl Compose {
                 } else {
                     return None;
                 };
+                // Yours come after everybody else's.
+                let rank = if c.mine { rank - 10 } else { rank };
                 Some((rank * 1_000_000 + c.count as i64 * 1000 + c.last.timestamp() / 100_000, c))
             })
             .collect();
@@ -964,6 +966,34 @@ mod tests {
         assert_eq!(c.suggestions.first().map(|a| a.addr.as_str()), Some("priya@harbourworks.example"));
         c.handle(&KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &contacts, &mut Clip::default());
         assert_eq!(c.to.text(), "Priya Raman <priya@harbourworks.example>, ");
+    }
+
+    #[test]
+    fn your_own_addresses_come_last() {
+        let mut st = Store::demo();
+        let me = st.accounts[0].address.clone();
+        let (user, domain) = me.split_once('@').unwrap();
+        // Somebody at your provider whose address starts as yours does, and
+        // old mail that had yours in quotes.
+        let other = format!("{user}ng@{domain}");
+        st.messages[0].to = vec![Addr::new("", &other), Addr::written(&format!("'{me}'"), &format!("'{me}'"))];
+        st.messages[0].deleted = false;
+        let contacts = st.contacts();
+        let is_mine = |c: &&Contact| st.is_me(&c.addr.addr);
+        assert!(contacts.iter().all(|c| c.mine == st.is_me(&c.addr.addr)));
+        assert_eq!(contacts.iter().filter(is_mine).count(), st.identities().len(), "each once");
+        let mut c = Compose::new(0, "");
+        c.field = Field::To;
+        let mut offered = |typed: &str| {
+            c.to.set(typed);
+            c.suggest(&contacts);
+            c.suggestions.iter().map(|a| a.addr.clone()).collect::<Vec<_>>()
+        };
+        let all = offered(user);
+        let at = |a: &str| all.iter().position(|x| x == a);
+        assert!(at(&other).is_some() && at(&me).is_none_or(|i| at(&other) < Some(i)), "{all:?}");
+        assert_eq!(offered(&me), std::slice::from_ref(&me), "the one address, without quotes");
+        assert!(offered(&format!("{me}, {me}x")).is_empty());
     }
 
     #[test]

@@ -27,12 +27,7 @@ pub struct Header {
 
 fn addrs(list: Option<mail_parser::AddressList<'_>>) -> Vec<Addr> {
     let Some(list) = list else { return Vec::new() };
-    list.mailboxes()
-        .filter_map(|m| {
-            let addr = m.address()?.to_string();
-            Some(Addr { name: m.name().unwrap_or("").trim().to_string(), addr })
-        })
-        .collect()
+    list.mailboxes().filter_map(|m| Some(Addr::written(m.name().unwrap_or(""), m.address()?))).collect()
 }
 
 fn angle(id: &str) -> String {
@@ -756,6 +751,31 @@ pub fn parse_own(raw: &[u8]) -> Own {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quotes_around_addresses_go() {
+        // As Outlook writes them: in the name, or in the address as well.
+        let raw = b"From: \"ann@example.org\" <Ann@example.org>\r\nTo: \"'bo@example.net'\" <'bo@example.net'>, \r\n \"'cy@example.net'\" <cy@example.net>, 'Di Example' <di@example.net>, \r\n \"ed@bank.example\" <ed@other.example>\r\n\r\n";
+        let h = parse_header(raw);
+        assert_eq!(h.from.unwrap().full(), "Ann@example.org", "a name that's only the address isn't one");
+        let to: Vec<String> = h.to.iter().map(Addr::full).collect();
+        // A name that's another address stays: it's there to be seen.
+        let want =
+            ["bo@example.net", "cy@example.net", "'Di Example' <di@example.net>", "ed@bank.example <ed@other.example>"];
+        assert_eq!(to, want);
+        // The same when it's typed or pasted. Quotes that belong there stay.
+        for (typed, want) in [
+            ("'bo@example.net' <'bo@example.net'>", "bo@example.net"),
+            ("'bo@example.net'", "bo@example.net"),
+            ("\"Bo\" <bo@example.net>", "Bo <bo@example.net>"),
+            ("o'neil@example.net", "o'neil@example.net"),
+            ("\"b o\"@example.net", "\"b o\"@example.net"),
+            ("''", "''"),
+            ("'", "'"),
+        ] {
+            assert_eq!(Addr::parse(typed).unwrap().full(), want, "{typed}");
+        }
+    }
 
     #[test]
     fn headers_decode() {

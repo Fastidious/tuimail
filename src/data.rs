@@ -122,6 +122,20 @@ impl Addr {
         Addr { name: name.to_string(), addr: addr.to_string() }
     }
 
+    /// An address as a message or a person wrote it. Outlook puts quotes
+    /// around an address it has no name for, and some mail has them in the
+    /// address itself; none can end in one. A name that only says the
+    /// address again is no name.
+    pub fn written(name: &str, addr: &str) -> Self {
+        let bare = |s: &str| {
+            let s = s.trim();
+            let inner = ['\'', '"'].iter().find_map(|&q| s.strip_prefix(q)?.strip_suffix(q));
+            inner.map(str::trim).filter(|i| !i.is_empty()).unwrap_or(s).to_string()
+        };
+        let (name, addr) = (name.trim(), bare(addr));
+        Addr::new(if bare(name).eq_ignore_ascii_case(&addr) { "" } else { name }, &addr)
+    }
+
     /// "Name <addr>", or just the address when there is no name.
     pub fn full(&self) -> String {
         if self.name.is_empty() { self.addr.clone() } else { format!("{} <{}>", self.name, self.addr) }
@@ -140,9 +154,9 @@ impl Addr {
         if let (Some(lt), true) = (s.rfind('<'), s.ends_with('>')) {
             let addr = s[lt + 1..s.len() - 1].trim();
             let name = s[..lt].trim().trim_matches('"').trim();
-            return Some(Addr::new(name, addr));
+            return Some(Addr::written(name, addr));
         }
-        Some(Addr::new("", s))
+        Some(Addr::written("", s))
     }
 
     pub fn looks_valid(&self) -> bool {
@@ -392,12 +406,14 @@ pub fn snippet_of(body: &str) -> String {
     out
 }
 
-/// Who you've written to or heard from, for address completion.
+/// Who you've written to or heard from, and you, for address completion.
 #[derive(Clone, Debug)]
 pub struct Contact {
     pub addr: Addr,
     pub count: usize,
     pub last: DateTime<Local>,
+    /// An address of yours: offered after everybody else's.
+    pub mine: bool,
 }
 
 pub enum When {
@@ -493,7 +509,7 @@ impl Store {
     }
 
     pub fn contacts(&self) -> Vec<Contact> {
-        let mine: std::collections::HashSet<String> =
+        let mut mine: std::collections::HashSet<String> =
             self.identities().into_iter().map(|(_, a)| a.to_lowercase()).collect();
         let mut map: HashMap<String, Contact> = HashMap::new();
         for m in self.messages.iter().filter(|m| !m.deleted && m.folder != Role::Spam) {
@@ -502,7 +518,8 @@ impl Store {
                 if key.is_empty() || mine.contains(&key) {
                     continue;
                 }
-                let c = map.entry(key).or_insert_with(|| Contact { addr: a.clone(), count: 0, last: m.date });
+                let c =
+                    map.entry(key).or_insert_with(|| Contact { addr: a.clone(), count: 0, last: m.date, mine: false });
                 c.count += 1;
                 if m.date > c.last {
                     c.last = m.date;
@@ -512,7 +529,15 @@ impl Store {
                 }
             }
         }
-        map.into_values().collect()
+        let mut all: Vec<Contact> = map.into_values().collect();
+        for (i, address) in self.identities() {
+            // Once each, though accounts may share one.
+            if mine.remove(&address.to_lowercase()) && !address.is_empty() {
+                let addr = self.accounts[i].from(&address);
+                all.push(Contact { addr, count: 0, last: DateTime::default(), mine: true });
+            }
+        }
+        all
     }
 
     /// Work out conversations from Message-ID, In-Reply-To and References.
