@@ -1320,6 +1320,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_search_with_nothing_says_what_to_try() {
+        use crate::ui::tests::render_text;
+        let (mut app, tx) = live_app();
+        let mut old = row(1, 10, "inbox", "INBOX", "Kiln");
+        old.date = Local.with_ymd_and_hms(2014, 10, 5, 12, 0, 0).unwrap().timestamp();
+        tx.send(Event::Rows { account: 0, rows: vec![old, row(2, 11, "inbox", "INBOX", "Other")] }).unwrap();
+        app.pump();
+        let mut screen = |q: &str, w: u16| {
+            app.search = Some(q.into());
+            app.rebuild();
+            render_text(&mut app, w, 40)
+        };
+        let long = "Older mail may have it · Ctrl+K › “Search the server too”";
+        assert!(screen("October 2014", 160).contains(long));
+        let narrow = screen("October 2014", 50);
+        assert!(narrow.contains("Ctrl+K › Search the server too") && !narrow.contains("Older mail"), "{narrow}");
+        // A date alone is known here: there's nothing to ask the server.
+        let none = screen("on:2013", 160);
+        assert!(none.contains("No mail matches “on:2013”") && !none.contains("Search the server too"), "{none}");
+        let odd = screen("on:october", 160);
+        assert!(odd.contains("Dates go like 2014, 2014-10 or 2014-10-05") && !odd.contains("Older mail"), "{odd}");
+        let one = screen("on:2014-10", 160);
+        assert!(one.contains("Kiln") && !one.contains("No mail matches"), "{one}");
+    }
+
+    #[test]
     fn all_headers_are_fetched_and_shown() {
         use crate::app::Overlay;
         use crate::keys::Action;

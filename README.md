@@ -469,10 +469,16 @@ spelling as you write** turns it all off or on (`spelling` in the config).
 ### Search
 
 Type in the palette and choose "Search all mail". Operators: `from:`, `to:`,
-`subject:`, `in:` (a folder), `account:`, `has:attachment`, `is:unread`,
-`is:read`, `is:starred`, and `"quoted phrases"`. Trash and Spam are left out
-unless you ask for them with `in:`. Words match the start of words anywhere in
-a message, its text included, from the local index.
+`subject:`, `in:` (a folder), `account:`, `before:`, `after:`, `on:`,
+`has:attachment`, `is:unread`, `is:read`, `is:starred`, and
+`"quoted phrases"`. Trash and Spam are left out unless you ask for them with
+`in:`. Words match the start of words anywhere in a message, its text
+included, from the local index.
+
+Dates are a year, a month or a day: `on:2014`, `on:2014-10`, `on:2014-10-05`.
+`after:` has the date itself in it and `before:` stops short of it, as in
+Gmail, so `after:2014-10 before:2015` is October to December 2014. They find
+mail of any age without asking the server.
 
 The text of mail older than a year isn't kept here, so a search can't see it.
 **Ctrl+K › Search the server too** has the server look for the same words and

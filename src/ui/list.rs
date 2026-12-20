@@ -134,8 +134,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
         let w = fmt::width(&msg) as u16;
         let cx = area.x + area.width.saturating_sub(w) / 2;
         paint::put(buf, area, cx, rows_top + avail / 3, &msg, italic(p.faint));
-        if app.filter.is_empty() && app.can_ask_server() {
-            let more = format!("{} › Search the server too looks in older mail", app.keymap.hint(Action::Palette));
+        if let Some(more) = search_hint(app, area.width as usize) {
             let cx = area.x + area.width.saturating_sub(fmt::width(&more) as u16) / 2;
             paint::put_fit(
                 buf,
@@ -150,6 +149,20 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
     }
 
     ListOut { page: avail.max(1) as usize, hits, offset: off }
+}
+
+/// What to try when a search finds nothing.
+fn search_hint(app: &App, width: usize) -> Option<String> {
+    let q = app.search.as_ref().filter(|_| app.filter.is_empty())?;
+    if crate::search::parse(q).odd_date() {
+        return Some("Dates go like 2014, 2014-10 or 2014-10-05".into());
+    }
+    if !app.can_ask_server() {
+        return None;
+    }
+    let (key, name) = (app.keymap.hint(Action::Palette), Action::SearchServer.label());
+    let long = format!("Older mail may have it · {key} › “{name}”");
+    Some(if fmt::width(&long) <= width { long } else { format!("{key} › {name}") })
 }
 
 fn party(c: &Ctx, m: &Message) -> String {
