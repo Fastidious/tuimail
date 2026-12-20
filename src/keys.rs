@@ -68,6 +68,8 @@ pub enum Action {
     CheckSpelling,
     SelectText,
     CopyText,
+    /// More room for the message, or for the compose window.
+    Maximise,
     /// The palette again, from the compose window: the key it has outside
     /// edits text there.
     WritingPalette,
@@ -86,7 +88,7 @@ pub enum Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 62] = [
+    pub const ALL: [Action; 63] = [
         Action::Quit,
         Action::Help,
         Action::About,
@@ -148,6 +150,7 @@ impl Action {
         Action::CheckSpelling,
         Action::SelectText,
         Action::CopyText,
+        Action::Maximise,
         Action::WritingPalette,
     ];
 
@@ -215,6 +218,7 @@ impl Action {
             Action::CheckSpelling => "check_spelling",
             Action::SelectText => "select_text",
             Action::CopyText => "copy_text",
+            Action::Maximise => "maximise",
             Action::WritingPalette => "palette_writing",
         }
     }
@@ -283,6 +287,7 @@ impl Action {
             Action::CheckSpelling => "Check spelling as you write",
             Action::SelectText => "Select text",
             Action::CopyText => "Copy what's selected",
+            Action::Maximise => "Maximise or restore",
         }
     }
 
@@ -305,7 +310,7 @@ impl Action {
             | Action::LookupKeys
             | Action::FixSpelling
             | Action::WritingPalette => Scope::Compose,
-            Action::SelectText | Action::CopyText => Scope::Text,
+            Action::SelectText | Action::CopyText | Action::Maximise => Scope::Text,
             _ => Scope::Main,
         }
     }
@@ -477,6 +482,9 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("alt+a", Action::SelectText),
     ("alt+6", Action::CopyText),
     ("f5", Action::Sync),
+    // Alt types letters in some terminals; F6 reaches every app.
+    ("f6", Action::Maximise),
+    ("alt+m", Action::Maximise),
     ("f7", Action::FixSpelling),
 ];
 

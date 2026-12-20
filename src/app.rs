@@ -146,6 +146,7 @@ const SECTIONS: &[(&str, &[Action])] = &[
             Action::FixSpelling,
             Action::SelectText,
             Action::CopyText,
+            Action::Maximise,
         ],
     ),
     (
@@ -179,6 +180,7 @@ const SECTIONS: &[(&str, &[Action])] = &[
             Action::LoadPictures,
             Action::FullHeader,
             Action::AllHeaders,
+            Action::Maximise,
             Action::SelectText,
             Action::CopyText,
             Action::SearchServer,
@@ -404,6 +406,11 @@ pub struct App {
     /// The reader shows every recipient, label and attachment, at the
     /// cost of a header that changes height from message to message.
     pub full_header: bool,
+    /// The message takes most of the room: the folders shrink to the rail
+    /// and the list to a few rows.
+    pub big_reader: bool,
+    /// The compose window takes most of the room.
+    pub big_compose: bool,
     /// Whether choices made here (theme, icons, threads, panes) go back
     /// into the config file: not with --no-config, in a test, or in a
     /// picture of one frame.
@@ -524,6 +531,8 @@ impl App {
             contacts: Vec::new(),
             sidebar_visible: true,
             full_header: false,
+            big_reader: false,
+            big_compose: false,
             remember: false,
             unsaved: Default::default(),
             save_due: false,
@@ -598,6 +607,8 @@ impl App {
                     "color" => Text(self.depth.config_name().into()),
                     "threaded" => Flag(self.view == View::Threaded),
                     "full_header" => Flag(self.full_header),
+                    "maximise_reading" => Flag(self.big_reader),
+                    "maximise_writing" => Flag(self.big_compose),
                     "send_html" => Flag(self.settings.send_html),
                     "prefer_html" => Flag(self.settings.prefer_html),
                     "spelling" => Flag(self.settings.spelling),
@@ -1030,6 +1041,18 @@ impl App {
                     self.focus = Focus::List;
                 }
             }
+            Action::Maximise if self.compose.is_some() => {
+                self.big_compose = !self.big_compose;
+                self.chose("maximise_writing");
+                self.toast(if self.big_compose { "Writing: maximised" } else { "Writing: usual size" });
+            }
+            Action::Maximise => {
+                self.big_reader = !self.big_reader;
+                self.chose("maximise_reading");
+                // Other widths break lines elsewhere: stay at the same text.
+                self.read.keep_place();
+                self.toast(if self.big_reader { "Reading: maximised" } else { "Reading: usual size" });
+            }
             Action::ToggleThreads => {
                 self.chose("threaded");
                 self.view = match self.view {
@@ -1388,6 +1411,10 @@ impl App {
                     _ => "read",
                 }
             }
+            Action::Maximise => match draft.map_or(self.big_reader, |_| self.big_compose) {
+                true => "maximised",
+                false => "usual size",
+            },
             Action::FullHeader if self.full_header => "full",
             Action::FullHeader => "short",
             Action::ToggleThreads if self.view == View::Threaded => "threaded",
@@ -2735,7 +2762,13 @@ impl App {
                 Some(Divider::List) => {
                     let top = self.hits.body_top;
                     let h = self.hits.list_area.height + self.hits.reader_area.height;
-                    if h > 0 {
+                    // Dragged to a size of its own, it's no longer maximised.
+                    if self.big_reader && Some(ev.row) != self.hits.list_handle {
+                        self.big_reader = false;
+                        self.read.keep_place();
+                        self.chose("maximise_reading");
+                    }
+                    if h > 0 && !self.big_reader {
                         let pct = (ev.row.saturating_sub(top) as u32 * 100 / h as u32) as u16;
                         self.list_pct = pct.clamp(20, 80);
                     }
@@ -2744,6 +2777,8 @@ impl App {
             },
             MouseEventKind::Up(MouseButton::Left) => match self.drag.take() {
                 Some(Divider::Sidebar) => self.chose("folders_width"),
+                // Still maximised: it was a click, and nothing moved.
+                Some(Divider::List) if self.big_reader => {}
                 Some(Divider::List) => self.chose("list_height"),
                 None => self.release_message(),
             },

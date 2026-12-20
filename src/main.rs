@@ -278,6 +278,8 @@ fn start() -> io::Result<()> {
     };
     // How it was left last time.
     app.full_header = cfg.full_header.unwrap_or(false);
+    app.big_reader = cfg.maximise_reading.unwrap_or(false);
+    app.big_compose = cfg.maximise_writing.unwrap_or(false);
     app.sidebar_visible = cfg.folders.unwrap_or(true);
     if let Some(w) = cfg.folders_width {
         app.sidebar_w = w.clamp(18, 44);

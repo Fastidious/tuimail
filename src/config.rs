@@ -17,6 +17,9 @@ pub struct Config {
     pub threaded: Option<bool>,
     /// The reader's full header, rather than the short one.
     pub full_header: Option<bool>,
+    /// Open with the message, or the compose window, maximised.
+    pub maximise_reading: Option<bool>,
+    pub maximise_writing: Option<bool>,
     /// Show the folders panel (default true).
     pub folders: Option<bool>,
     /// Width of the folders panel, in columns.

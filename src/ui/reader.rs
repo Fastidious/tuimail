@@ -89,7 +89,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme, g: &Glyphs
     let top = area.y + 1;
     let h = area.height.saturating_sub(2);
     let max = doc.lines.len().saturating_sub(h as usize) as u16;
-    let scroll = app.reader_scroll.min(max);
+    let top_row = app.read.kept_row(&doc.lines, &doc.copies, header);
+    let scroll = top_row.map_or(app.reader_scroll, |r| r.min(u16::MAX as usize) as u16).min(max);
     let clip = Rect::new(cx, area.y, cw.min(area.right().saturating_sub(cx)), area.height);
     let mut hits = Vec::new();
     for (i, (line, targets)) in doc.lines.iter().zip(&doc.targets).skip(scroll as usize).take(h as usize).enumerate() {

@@ -271,6 +271,24 @@ pub struct Reader {
     press: Option<Press>,
     /// The last click: when, where, and how many it made in a row.
     taps: Option<(Instant, Position, u8)>,
+    /// The text to have at the top of the next frame, however it's wrapped.
+    keep: Option<Kept>,
+}
+
+/// A place in the text that doesn't depend on how wide it's laid out.
+#[derive(Clone, Copy)]
+struct Kept {
+    /// How many lines of the message (before wrapping) start by there.
+    line: usize,
+    /// How many characters of that line come before it, spaces aside.
+    chars: usize,
+}
+
+/// The characters in a row, without its quote bars, and spaces aside:
+/// wrapping takes those out.
+fn solid(l: &Line<'static>, c: &Copies) -> usize {
+    let text = l.spans.iter().flat_map(|s| s.content.chars()).skip(c.decor as usize);
+    text.filter(|c| !c.is_whitespace()).count()
 }
 
 impl Reader {
@@ -291,10 +309,43 @@ impl Reader {
             }
         }
         self.page = page;
+        self.keep = None;
     }
 
     pub fn let_go(&mut self) {
         self.press = None;
+    }
+
+    /// The pane is about to change size: keep what's at its top there.
+    pub fn keep_place(&mut self) {
+        let Page { lines, copies, body, top, .. } = &self.page;
+        // In the header there's nothing to lose.
+        self.keep = (*top > *body && *top < lines.len().min(copies.len())).then(|| {
+            let text = |r: &usize| !copies[*r].skipped();
+            let starts = |r: &usize| copies[*r].join == Join::Break;
+            let first = (*body..=*top).rev().find(|r| starts(r)).unwrap_or(*body);
+            Kept {
+                line: (*body..=*top).filter(|r| text(r) && starts(r)).count(),
+                chars: (first..*top).filter(text).map(|r| solid(&lines[r], &copies[r])).sum(),
+            }
+        });
+    }
+
+    /// The row in a new layout with the text that was to be kept at the top.
+    pub fn kept_row(&self, lines: &[Line<'static>], copies: &[Copies], body: usize) -> Option<usize> {
+        let keep = self.keep?;
+        let rows = || (body..lines.len().min(copies.len())).filter(|&r| !copies[r].skipped());
+        let starts = |r: &usize| copies[*r].join == Join::Break;
+        let first = rows().filter(starts).nth(keep.line.checked_sub(1)?)?;
+        let (mut at, mut before) = (first, 0);
+        for r in rows().skip_while(|r| *r < first).take_while(|r| *r == first || !starts(r)) {
+            if before > keep.chars {
+                break;
+            }
+            at = r;
+            before += solid(&lines[r], &copies[r]);
+        }
+        Some(at)
     }
 }
 
@@ -630,6 +681,34 @@ mod tests {
 
     fn toast(a: &App) -> String {
         a.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn maximising_stays_at_the_same_text() {
+        // Every word its own, so a row says where it is.
+        let para = |p: usize| (0..120).map(|w| format!("w{p}x{w}")).collect::<Vec<_>>().join(" ");
+        let body = (0..12).map(para).collect::<Vec<_>>().join("\n\n> quoted\n\n");
+        let mut a = reading(&body, None);
+        let top = |a: &App| {
+            let l = &a.read.page.lines[a.read.page.top];
+            l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()
+        };
+        render_text(&mut a, 140, 40);
+        for at in [0, 25, 40, 61] {
+            a.reader_scroll = at;
+            render_text(&mut a, 140, 40);
+            let was = top(&a);
+            let word = was.split_whitespace().next().unwrap_or_default().to_string();
+            let width = a.read.page.area.width;
+            a.run(Action::Maximise);
+            render_text(&mut a, 140, 40);
+            assert!(a.read.page.area.width > width);
+            assert!(top(&a).contains(&word), "at {at}: {was:?} became {:?}", top(&a));
+            // It moves from there as usual, and goes back to near where it was.
+            a.run(Action::Maximise);
+            render_text(&mut a, 140, 40);
+            assert!(a.reader_scroll.abs_diff(at) <= 1, "{at} became {}", a.reader_scroll);
+        }
     }
 
     #[test]

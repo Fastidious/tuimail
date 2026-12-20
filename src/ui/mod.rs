@@ -53,7 +53,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App) -> Option<Position> {
     let status = Rect::new(area.x, area.bottom() - 1, area.width, 1);
     let side_w = if !app.sidebar_visible || area.width < 64 {
         0
-    } else if area.width < 100 {
+    } else if area.width < 100 || app.big_reader {
         RAIL_W
     } else {
         app.sidebar_w.clamp(18, 44).min(area.width / 3)
@@ -67,6 +67,14 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App) -> Option<Position> {
         body.height / 2
     } else {
         ((body.height as u32 * app.list_pct as u32 / 100) as u16).clamp(min_l, max_l)
+    };
+    // Maximised, the message leaves the list its title and a few rows, to
+    // see where you are and go on to the next one.
+    let list_h = if app.big_reader {
+        let least = if body.height < 16 { 4 } else { 5 };
+        (body.height / 5).clamp(least, 9).min(list_h)
+    } else {
+        list_h
     };
     let list = Rect::new(rx, body.y, rw, list_h);
     let reader = Rect::new(rx, body.y + list_h, rw, body.height - list_h);
@@ -96,8 +104,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App) -> Option<Position> {
     app.hits.reader = out.hits;
     app.reader_max = out.max;
     app.reader_page = out.step;
+    app.reader_scroll = (out.page.top as u16).min(out.max);
     app.read.lay(app.sel, out.page);
-    app.reader_scroll = app.reader_scroll.min(out.max);
 
     match app.drag {
         Some(Divider::Sidebar) => paint::vline(buf, side, side.right() - 1, side.y, side.height, g.vrule, fg(p.accent)),
@@ -440,6 +448,7 @@ pub(crate) mod tests {
             (Action::CheckSpelling, "on", "off"),
             (Action::ToggleHtml, "text", "HTML"),
             (Action::FullHeader, "short", "full"),
+            (Action::Maximise, "usual size", "maximised"),
             (Action::ToggleThreads, "flat", "threaded"),
             (Action::ToggleSidebar, "shown", "hidden"),
             (Action::NextTheme, "Lantern", "Paper"),
@@ -623,6 +632,81 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_message_and_the_compose_window_maximise() {
+        use crate::config::Setting;
+        let key = |a: &mut App, code| a.on_key(ratatui::crossterm::event::KeyEvent::from(code));
+        let f6 = ratatui::crossterm::event::KeyCode::F(6);
+        let sizes = [(40, 10), (63, 20), (80, 24), (99, 30), (120, 40), (132, 43), (220, 70)];
+        for (w, h) in sizes {
+            let mut a = app(0, IconSet::Unicode, Depth::True, false);
+            a.sel = a.msg_ids().last().copied();
+            render_text(&mut a, w, h);
+            let (list, reader) = (a.hits.list_area, a.hits.reader_area);
+            key(&mut a, f6);
+            let screen = render_text(&mut a, w, h);
+            let (big_list, big) = (a.hits.list_area, a.hits.reader_area);
+            // Never smaller, bigger wherever there's room, never everything.
+            assert!(big.width >= reader.width && big.height >= reader.height, "{w}×{h}");
+            assert!(h < 20 || big.height > reader.height, "{w}×{h}: {reader} to {big}");
+            assert!(w < 100 || big.width > reader.width, "{w}×{h}: {reader} to {big}");
+            assert!(big_list.height >= 4 && big_list.height <= list.height, "{w}×{h}");
+            assert!(a.hits.list.iter().any(|&(_, id)| Some(id) == a.sel), "{w}×{h}: the list shows where you are");
+            assert!(screen.contains("All Inboxes"), "{screen}");
+            assert!(matches!(a.choices(&a.unsaved)[..], [("maximise_reading", Setting::Flag(true))]));
+            key(&mut a, f6);
+            render_text(&mut a, w, h);
+            assert_eq!((a.hits.list_area, a.hits.reader_area), (list, reader));
+
+            // The compose window has its own size.
+            a.unsaved.clear();
+            a.run(Action::New);
+            render_text(&mut a, w, h);
+            let usual = a.hits.compose_area;
+            key(&mut a, f6);
+            let screen = render_text(&mut a, w, h);
+            let big = a.hits.compose_area;
+            assert!(!a.big_reader && a.big_compose);
+            assert_eq!(big.intersection(Rect::new(0, 0, w, h - 1)), big, "{w}×{h}: the status line stays");
+            assert_eq!(big.union(usual), big, "{w}×{h}");
+            assert!(w < 63 || big.width > usual.width && big.width < w, "{w}×{h}: {usual} to {big}");
+            assert!(w < 63 || screen.contains("F6 restore"), "{w}×{h}:\n{screen}");
+            assert!(matches!(a.choices(&a.unsaved)[..], [("maximise_writing", Setting::Flag(true))]));
+            // The next one opens as this one was left.
+            a.compose = None;
+            a.run(Action::New);
+            render_text(&mut a, w, h);
+            assert_eq!(a.hits.compose_area, big);
+            key(&mut a, f6);
+            render_text(&mut a, w, h);
+            assert_eq!(a.hits.compose_area, usual);
+        }
+    }
+
+    #[test]
+    fn dragging_the_list_sets_a_size_again() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton::Left, MouseEvent, MouseEventKind as Kind};
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        a.run(Action::Maximise);
+        render_text(&mut a, 120, 40);
+        a.unsaved.clear();
+        let mouse = |a: &mut App, kind, row| {
+            a.on_mouse(MouseEvent { kind, column: 60, row, modifiers: KeyModifiers::empty() });
+            render_text(a, 120, 40);
+        };
+        // A click on the edge moves nothing.
+        let edge = a.hits.list_handle.unwrap();
+        mouse(&mut a, Kind::Down(Left), edge);
+        mouse(&mut a, Kind::Up(Left), edge);
+        assert!(a.big_reader && a.unsaved.is_empty() && a.list_pct == 45);
+        mouse(&mut a, Kind::Down(Left), edge);
+        mouse(&mut a, Kind::Drag(Left), 20);
+        mouse(&mut a, Kind::Up(Left), 20);
+        assert!(!a.big_reader);
+        assert!(a.hits.reader_area.y.abs_diff(20) <= 1, "{}", a.hits.reader_area);
+        assert_eq!(a.unsaved.iter().copied().collect::<Vec<_>>(), ["list_height", "maximise_reading"]);
+    }
+
+    #[test]
     fn every_theme_renders_at_every_size() {
         let sizes = [(40, 10), (63, 20), (80, 24), (99, 30), (132, 43), (220, 70)];
         for theme in 0..THEMES.len() {
@@ -630,6 +714,7 @@ pub(crate) mod tests {
             let icons = [IconSet::Nerd, IconSet::Unicode, IconSet::Ascii][i];
             let depth = [Depth::True, Depth::Ansi256, Depth::Ansi16][i];
             let mut a = app(theme, icons, depth, theme % 2 == 1);
+            (a.big_reader, a.big_compose) = (theme >= 3, theme >= 3);
             let focuses = [Focus::Sidebar, Focus::List, Focus::Reader];
             for &(w, h) in &sizes {
                 for folder in (0..a.store.folders.len()).step_by(3) {

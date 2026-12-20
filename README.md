@@ -319,6 +319,7 @@ Every setting is optional, and flags win over the file.
 tuimail opens the way you left it. A theme picked with **F2** or the
 palette, an icon set (**F3**), a colour depth (**F4**), threads (**Ctrl+T**),
 the full header (**Ctrl+B**), the folders shown or hidden (**Ctrl+O**),
+the message or the compose window maximised (**F6**),
 text or HTML for the mail you read (**Ctrl+V**) and write (**Ctrl+K**),
 spelling checked or not, and the panes' sizes, dragged with the mouse, are written into the config file
 as soon as you choose them. Only those lines change; the rest of the
@@ -383,6 +384,9 @@ says which version this is.
 - **Ctrl+V** text or HTML · **Ctrl+W** HTML in the browser · **Ctrl+B** full header or short · **Ctrl+H** all headers
 - **Ctrl+T** flat or threaded · **Ctrl+O** shows or hides the folders · **Ctrl+Q** quits
 - **F5** checks for new mail
+- **F6** (or **Alt+M**) maximises the message, and back again: the folders
+  shrink to a rail of dots and the list to a few rows around the message
+  you're on. While writing, it does the same for the compose window
 - **F2** next theme · **F3** icon set · **F4** colour depth
 - **F7** next misspelt word, while writing
 - **Shift+↑ ↓** picks several · **Ctrl+A** picks them all
@@ -471,6 +475,8 @@ asks for it (Reply-To), or else to its sender.
 - Recipients complete from people you've written to or heard from, and then
   from your own addresses.
 - **F7** goes to the next misspelt word; see [Spelling](#spelling).
+- **F6** (or **Alt+M**) makes the window nearly as big as the terminal, and
+  back again. Reading and writing each keep their own size.
 
 ### Spelling
 
@@ -530,7 +536,8 @@ nothing is fetched until you open one. It never happens by itself.
 
 Click to select, double-click to open, scroll what's under the pointer.
 **Ctrl+click** and **Shift+click** pick several. Drag the edge of the
-folders or the top of the reader to resize. Links, attachments and folded
+folders or the top of the reader to resize; a maximised message goes back to
+the size you drag it to. Links, attachments and folded
 quotes in a message can be clicked, and dragging over its text
 [copies it](#copying-text).
 

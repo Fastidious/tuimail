@@ -22,16 +22,24 @@ use crate::theme::Palette;
 
 const LABEL_W: u16 = 9;
 
-/// Where the window goes: centred, with room around it.
-pub fn window(area: Rect) -> Rect {
-    let w = area.width.saturating_sub(6).min(100).max(area.width.min(40));
-    let h = area.height.saturating_sub(2).min(40).max(area.height.min(12));
+/// Where the window goes: centred, with room around it. Maximised, it
+/// leaves only an edge of the mail view, thinner the smaller the terminal.
+pub fn window(area: Rect, big: bool) -> Rect {
+    let mut w = area.width.saturating_sub(6).min(100).max(area.width.min(40));
+    let mut h = area.height.saturating_sub(2).min(40).max(area.height.min(12));
+    if big {
+        let (side, above) = ((area.width / 40).max(1), if area.height < 30 { 0 } else { area.height / 24 });
+        w = w.max(area.width.saturating_sub(2 * side));
+        h = h.max(area.height.saturating_sub(2 * above));
+    }
     Rect::new(area.x + (area.width - w) / 2, area.y + (area.height - h) / 2, w, h)
 }
 
 pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyphs) -> Option<Position> {
-    let r = window(area);
+    let r = window(area, app.big_compose);
     let bg = surface(p);
+    let size_key = app.keymap.hint(Action::Maximise);
+    let resize = if app.big_compose { "restore" } else { "maximise" };
     let spelling_key = app.keymap.hint(Action::FixSpelling);
     let select_key = app.keymap.hint(Action::SelectText);
     let (title, hints, pgp, format, warning) = {
@@ -303,12 +311,14 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
         let at = marks.iter().find(|(_, s)| *s == fix.spot).map(|(r, _)| *r);
         remedy_hits = remedies(buf, inner, fix, at, p, g);
     } else {
-        // Two more keys on the bottom edge, as far as there's room.
+        // More keys on the bottom edge, as far as there's room.
         let mut x = r.x + 3;
         let end = r.right().saturating_sub(fmt::width(format) as u16 + 6);
         let spelling = if marks.is_empty() { "" } else { &spelling_key };
         let select = if c.in_text() && !c.selecting() { &select_key } else { "" };
-        for (k, what) in [(spelling, "spelling"), (select, "select")].into_iter().filter(|(k, _)| !k.is_empty()) {
+        for (k, what) in
+            [(spelling, "spelling"), (select, "select"), (&size_key, resize)].into_iter().filter(|(k, _)| !k.is_empty())
+        {
             let hint = format!(" {k} {what} ");
             if x + fmt::width(&hint) as u16 <= end {
                 x = paint::put(buf, r, x, r.bottom() - 1, &hint, italic(p.faint)) + 1;

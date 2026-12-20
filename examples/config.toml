@@ -3,7 +3,7 @@
 # Everything is optional; command-line flags win over this file.
 #
 # What you change in the app (F2 theme, F3 icons, F4 colours, Ctrl+T threads,
-# Ctrl+B full header, Ctrl+O folders, Ctrl+V text or HTML, spelling on or
+# Ctrl+B full header, Ctrl+O folders, F6 maximise, Ctrl+V text or HTML, spelling on or
 # off, dragging the panes) is written back here, so tuimail opens as you left it. Only those lines change; the rest of
 # the file, comments included, stays as it is.
 
@@ -30,6 +30,11 @@ threaded = false
 
 # How much of the right side the message list takes, in percent (20 to 80).
 # list_height = 45
+
+# Open with the message, or the compose window, maximised. F6 switches
+# whichever is in front.
+# maximise_reading = false
+# maximise_writing = false
 
 # Where your reply goes: "top" (above the quote) or "bottom" (below it).
 reply = "top"
@@ -120,6 +125,6 @@ reply_all = ["ctrl+shift+r", "alt+r"]
 # star toggle_read select_all mark_all_read spam not_spam unsubscribe stop_waiting
 # open_html toggle_html html_default open_text load_pictures
 # full_header all_headers search_server send save_draft attach preview plain_text encrypt sign
-# look_up_keys fix_spelling check_spelling select_text copy_text check_mail add_account account_settings sign_in remove_account
+# look_up_keys fix_spelling check_spelling select_text copy_text maximise check_mail add_account account_settings sign_in remove_account
 # new_folder rename_folder delete_folder empty_trash empty_spam
 # pgp_keys make_pgp_key export_pgp_key back_up_pgp_key import_pgp_key

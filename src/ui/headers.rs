@@ -1,5 +1,5 @@
 //! The window with every header of a message: as big as compose's, over the
-//! same dimmed mail view.
+//! same dimmed mail view, and maximised when the message is.
 
 use ratatui::{buffer::Buffer, layout::Rect};
 
@@ -10,7 +10,7 @@ use crate::headers::Headers;
 use crate::theme::Palette;
 
 pub fn render(buf: &mut Buffer, area: Rect, h: &mut Headers, app: &App, p: &Palette, g: &Glyphs) -> Rect {
-    let r = compose::window(area);
+    let r = compose::window(area, app.big_reader);
     let subject = if h.subject.trim().is_empty() { "(no subject)" } else { h.subject.trim() };
     let title = fmt::fit(&format!("Headers · {subject}"), r.width.saturating_sub(6) as usize);
     frame(buf, r, p, g, &title, surface(p));
