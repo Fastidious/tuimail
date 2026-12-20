@@ -110,7 +110,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
                 };
                 let mut end = right;
                 if muted {
-                    end = paint::put_right(buf, area, right, y, g.mute, fg(p.faint)).saturating_sub(1);
+                    end = paint::put_right(buf, area, right, y, g.mute, fg(p.dim)).saturating_sub(1);
                 } else if let Some(n) = count {
                     let style = if matches!(f.role, Role::Drafts | Role::Waiting) {
                         italic(p.faint)
@@ -196,7 +196,7 @@ pub fn rail(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) ->
         paint::put(buf, area, x + 1, y, icon, fg(colour));
         let unread = st.unread_told(f);
         if st.is_muted(f) {
-            paint::put(buf, area, x + 3, y, g.mute, fg(p.faint));
+            paint::put(buf, area, x + 3, y, g.mute, fg(p.dim));
         } else if unread > 0 && f.role != Role::Flagged {
             let n = if unread > 9 { "+".to_string() } else { unread.to_string() };
             paint::put(buf, area, x + 3, y, &n, bold(if is_mono(p) { p.fg } else { p.accent }));

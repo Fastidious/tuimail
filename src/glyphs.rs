@@ -127,7 +127,9 @@ pub fn glyphs(set: IconSet, round: bool) -> Glyphs {
             vrule: "│",
             dot: "●",
             warn: if set == IconSet::Nerd { "\u{f071}" } else { "▲" },
-            mute: if set == IconSet::Nerd { "\u{f1f6}" } else { "⊘" },
+            // Not Font Awesome's, as the others are: it's wide, so in a font with
+            // one cell for every icon it comes out tiny.
+            mute: if set == IconSet::Nerd { "\u{f009b}" } else { "⊘" },
             picture: if set == IconSet::Nerd { "\u{f03e}" } else { "▣" },
             lock: if set == IconSet::Nerd { "\u{f023}" } else { "◈" },
             seal: if set == IconSet::Nerd { "\u{f0a3}" } else { "✓" },
