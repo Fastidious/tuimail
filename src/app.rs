@@ -1830,7 +1830,7 @@ impl App {
             let mut items = vec![search];
             if q.chars().count() >= 2 {
                 for m in found.iter().take(5) {
-                    let who = if m.is_mine() { "You".to_string() } else { m.from.short().to_string() };
+                    let who = st.sender(m);
                     items.push(Item {
                         cmd: Cmd::Message(m.id, q.to_string()),
                         group: "Messages",

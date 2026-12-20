@@ -499,13 +499,18 @@ impl Store {
         a.from(seen.find(|x| a.is_me(&x.addr)).map_or("", |x| x.addr.as_str())).addr
     }
 
-    /// Display a recipient list, saying "you" for this account's addresses.
-    pub fn people(&self, account: usize, list: &[Addr]) -> String {
+    /// What to call someone on a message. One of this account's own
+    /// addresses goes by the name you gave it, then the one it was sent
+    /// with.
+    pub fn called(&self, account: usize, a: &Addr) -> String {
         let me = &self.accounts[account];
-        list.iter()
-            .map(|a| if me.is_me(&a.addr) { "you".to_string() } else { a.short().to_string() })
-            .collect::<Vec<_>>()
-            .join(", ")
+        let name = if me.is_me(&a.addr) { me.from(&a.addr).name } else { String::new() };
+        if name.trim().is_empty() { a.short().to_string() } else { name }
+    }
+
+    /// Display a recipient list, by name.
+    pub fn people(&self, account: usize, list: &[Addr]) -> String {
+        list.iter().map(|a| self.called(account, a)).collect::<Vec<_>>().join(", ")
     }
 
     pub fn contacts(&self) -> Vec<Contact> {
@@ -581,11 +586,11 @@ impl Store {
         }
     }
 
-    /// Your name on a message of yours, for its initials: the account's, or
-    /// the one it was sent with.
-    pub fn my_name<'a>(&'a self, m: &'a Message) -> &'a str {
-        let names = [self.accounts[m.account].from_name.trim(), m.from.name.trim()];
-        names.into_iter().find(|n| !n.is_empty()).unwrap_or("You")
+    /// What to call whoever sent a message. Yours go by your name, for the
+    /// address they were sent from.
+    pub fn sender(&self, m: &Message) -> String {
+        let name = self.called(m.account, &m.from);
+        if name.is_empty() && m.is_mine() { self.accounts[m.account].address.clone() } else { name }
     }
 
     pub fn next_thread(&self) -> usize {
@@ -600,7 +605,7 @@ impl Store {
             hue,
             signature: sig.to_string(),
             remote: false,
-            from_name: String::new(),
+            from_name: DEMO_NAME.into(),
             aliases: Vec::new(),
         };
         let accounts = vec![
@@ -758,7 +763,10 @@ impl Store {
 }
 
 /// Stands for "this account's own address" in the demo data.
-const YOU: (&str, &str) = ("You", "");
+const YOU: (&str, &str) = (DEMO_NAME, "");
+
+/// Whose mail the demo is.
+const DEMO_NAME: &str = "Sam Rivera";
 
 struct Builder {
     now: DateTime<Local>,

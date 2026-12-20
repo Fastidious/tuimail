@@ -674,8 +674,9 @@ pub(crate) mod tests {
             [false, true].map(|full| {
                 a.full_header = full;
                 let screen = render_text(a, 140, 40);
-                assert!(screen.contains("to you"), "{screen}");
-                screen.lines().any(|l| l.contains("to you") && l.contains(&mark))
+                let to = format!("to Sam Rivera  {}", a.store.accounts[a.store.messages[id].account].address);
+                assert!(screen.contains(&to), "{screen}");
+                screen.lines().any(|l| l.contains(&to) && l.contains(&mark))
             })
         };
         a.select_folder(unified);
@@ -763,7 +764,59 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn your_own_mail_has_your_initials() {
+    fn the_header_says_which_of_your_addresses_it_came_to() {
+        use crate::data::{Addr, Alias, Role};
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        let id = a.msg_ids().into_iter().find(|&i| !a.store.messages[i].is_mine()).unwrap();
+        a.sel = Some(id);
+        let account = a.store.messages[id].account;
+        let alias = |name: &str, addr: &str| Alias { addr: Addr::new(name, addr), signature: None };
+        a.store.accounts[account].aliases = vec![alias("", "shop@alias.example"), alias("Sammy", "sam@alias.example")];
+        let to = |a: &mut App, to: &[(&str, &str)]| {
+            a.store.messages[id].to = to.iter().map(|(n, x)| Addr::new(n, x)).collect();
+            [false, true].map(|full| {
+                a.full_header = full;
+                render_text(a, 140, 40)
+            })
+        };
+        // An alias goes by its own name, or else by the account's, and not
+        // by what the sender calls you.
+        for (sent, want) in [
+            (("SAM R", "Shop@alias.example"), "to Sam Rivera  Shop@alias.example"),
+            (("", "sam@alias.example"), "to Sammy  sam@alias.example"),
+        ] {
+            for text in to(&mut a, &[sent]) {
+                assert!(text.contains(want), "{want}: {text}");
+            }
+        }
+        // Among many, the short header has you first, and the full one
+        // everybody as they were.
+        let many: Vec<(String, String)> =
+            (0..9).map(|i| (format!("Somebody Number{i}"), format!("s{i}@x.example"))).collect();
+        let mut list: Vec<(&str, &str)> = many.iter().map(|(n, x)| (n.as_str(), x.as_str())).collect();
+        list.push(("", "shop@alias.example"));
+        let [short, full] = to(&mut a, &list);
+        assert!(short.contains("to Sam Rivera  shop@alias.example, Somebody Number0"), "{short}");
+        assert!(short.contains(" others"), "{short}");
+        assert!(full.contains("to Somebody Number0, Somebody Number1,"), "{full}");
+        assert!(full.contains("Somebody Number8, Sam Rivera  shop@alias.example"), "{full}");
+        // With no name anywhere, the address is enough, once.
+        a.store.accounts[account].from_name.clear();
+        for text in to(&mut a, &[("", "shop@alias.example")]) {
+            assert!(text.contains("to shop@alias.example") && text.matches("shop@alias").count() == 1, "{text}");
+        }
+        // In the list, sent mail names you as well.
+        a.store.accounts[account].from_name = "Sam Rivera".into();
+        let sent = a.store.folders.iter().position(|f| f.role == Role::Sent && f.account == Some(account)).unwrap();
+        let mine = a.store.messages.iter().position(|m| m.folder == Role::Sent && m.account == account).unwrap();
+        let address = a.store.accounts[account].address.clone();
+        a.store.messages[mine].to = vec![Addr::new("", &address)];
+        a.select_folder(sent);
+        assert!(render_text(&mut a, 140, 40).contains("to Sam Rivera"));
+    }
+
+    #[test]
+    fn your_own_mail_has_your_name_and_the_address_it_went_from() {
         for full in [false, true] {
             let mut a = app(0, IconSet::Unicode, Depth::True, false);
             a.full_header = full;
@@ -772,14 +825,31 @@ pub(crate) mod tests {
             let address = a.store.accounts[account].address.clone();
             a.store.messages[id].mine = true;
             a.store.messages[id].from = crate::data::Addr::new("Sam Rivera", &address);
-            // The list and the header both call you You, with the initials
-            // of the name it was sent with, or of the account's if it has one.
+            // The list and the header both go by the account's name, or the
+            // one it was sent with if that has none.
+            let both = |a: &mut App, who: &str, addr: &str| {
+                let text = render_text(a, 140, 40);
+                assert_eq!(text.matches(who).count(), 2, "{who}: {text}");
+                assert!(text.contains(&format!("{who}  {addr}")), "{who} {addr}: {text}");
+                assert!(!text.contains(" You "), "{text}");
+            };
+            a.store.accounts[account].from_name = "Quentin Zed".into();
+            both(&mut a, " QZ  Quentin Zed", &address);
+            a.store.accounts[account].from_name.clear();
+            both(&mut a, " SR  Sam Rivera", &address);
+            // From an alias, by its own name.
+            let alias = crate::data::Addr::new("Zed Sales", "sales@alias.example");
+            a.store.accounts[account].aliases = vec![crate::data::Alias { addr: alias, signature: None }];
+            a.store.messages[id].from = crate::data::Addr::new("", "sales@alias.example");
+            both(&mut a, " ZS  Zed Sales", "sales@alias.example");
+            // With no name anywhere, the address, once.
+            a.store.accounts[account].aliases.clear();
+            a.store.messages[id].from = crate::data::Addr::new("", &address);
             let text = render_text(&mut a, 140, 40);
-            assert_eq!(text.matches(" SR  You ").count(), 2, "{text}");
-            a.store.accounts[account].from_name = "Ada Lindqvist".into();
-            let text = render_text(&mut a, 140, 40);
-            assert_eq!(text.matches(" AL  You ").count(), 2, "{text}");
-            assert!(!text.contains(" YO "), "{text}");
+            assert!(
+                text.contains(&format!("  {address}   ")) && !text.contains(&format!("{address}  {address}")),
+                "{text}"
+            );
         }
     }
 

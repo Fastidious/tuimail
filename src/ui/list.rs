@@ -170,10 +170,8 @@ fn party(c: &Ctx, m: &Message) -> String {
     if c.sent_view || (m.is_mine() && m.folder == Role::Drafts) {
         let to = st.people(m.account, &m.to);
         if to.is_empty() { "(no recipient)".into() } else { format!("to {to}") }
-    } else if m.is_mine() {
-        "You".into()
     } else {
-        m.from.short().to_string()
+        st.sender(m)
     }
 }
 
@@ -266,7 +264,7 @@ fn timeline(buf: &mut Buffer, c: &Ctx, rect: Rect, r: &MsgRow) {
     let mut x = paint::put(buf, area, area.x + 10, y, &prefix(r, g), fg(p.faint));
     let mine = m.is_mine();
     let key = if mine { &st.accounts[m.account].address } else { &m.from.addr };
-    let pill = format!(" {} ", fmt::initials(if mine { st.my_name(m) } else { m.from.short() }));
+    let pill = format!(" {} ", fmt::initials(&st.sender(m)));
     x = paint::put(buf, area, x, y, &pill, pill_style(p, mine, key)) + 1;
     let style = if m.unread { bold(p.strong) } else { fg(p.fg) };
     let sender_max = 20.min(end.saturating_sub(x + 2));

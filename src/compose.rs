@@ -246,11 +246,7 @@ impl Compose {
         c.to.set(&list(&to));
         c.cc.set(&list(&cc));
         c.subject.set(&prefixed("Re:", &m.subject));
-        let attribution = format!(
-            "On {}, {} wrote:",
-            m.date.format("%a %-d %b %Y at %H:%M"),
-            if m.is_mine() { "you" } else { m.from.short() }
-        );
+        let attribution = format!("On {}, {} wrote:", m.date.format("%a %-d %b %Y at %H:%M"), st.sender(m));
         let quoted = format!("{attribution}\n{}", quote(markdown::split_signature(&m.body).0.trim_end()));
         let sig = sig_block(signature);
         if top {
@@ -890,6 +886,19 @@ impl Compose {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quote_of_your_own_names_you() {
+        // It's read by somebody else: "you wrote" would mean them.
+        let mut st = Store::demo();
+        let id = st.messages.iter().position(|m| m.is_mine() && m.folder == crate::data::Role::Sent).unwrap();
+        let account = st.messages[id].account;
+        st.accounts[account].from_name = "Quentin Zed".into();
+        for (all, top) in [(false, false), (true, true)] {
+            let text = Compose::reply(&st, id, all, "", top).body.text();
+            assert!(text.contains(", Quentin Zed wrote:") && !text.contains("you wrote"), "{text}");
+        }
+    }
 
     #[test]
     fn reply_all_leaves_you_out() {

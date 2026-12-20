@@ -139,7 +139,8 @@ aliases = ["sales@example.com", "Ann Other <ann@example.com>"]
 "sales@example.com" = "The sales desk"   # left out, the account's; "", none at all
 ```
 
-A reply goes out from the address the message came to, with that address's
+A message's header says which of them it came to, after your name: "to Ann
+Other  ann@example.com". A reply goes out from that address, with that address's
 signature, and **Reply all** leaves every address of yours out. **← →** on
 From goes through them all. Your provider has to let you send from an alias:
 Gmail puts your own address back in unless it's set up there under "Send mail

@@ -20,7 +20,7 @@ use crate::pictures::View;
 use super::rich::{self, Doc};
 use super::{account_color, bold, fg, fmt, is_mono, italic, paint, pill_style};
 use crate::app::{App, Target};
-use crate::data::{Account, Message, Role, Store};
+use crate::data::{Account, Addr, Message, Role, Store};
 use crate::glyphs::Glyphs;
 use crate::reading::Page;
 use crate::theme::{Palette, Theme};
@@ -293,7 +293,100 @@ fn files_of<'a>(m: &'a Message, app: &App, inline: &HashSet<String>) -> Vec<(usi
         .collect()
 }
 
-/// "you, Ada Lindqvist and 3 others", in `room` columns.
+/// Who a message went to: each one's name, and the address if it's one of
+/// yours, as you may have several.
+struct Went {
+    name: String,
+    addr: String,
+}
+
+impl Went {
+    fn all<'a>(st: &Store, account: usize, list: impl Iterator<Item = &'a Addr>) -> Vec<Went> {
+        list.map(|a| {
+            let name = st.called(account, a);
+            let mine = st.accounts[account].is_me(&a.addr) && name != a.addr;
+            Went { name, addr: if mine { a.addr.clone() } else { String::new() } }
+        })
+        .collect()
+    }
+
+    fn text(&self) -> String {
+        if self.addr.is_empty() { self.name.clone() } else { format!("{}  {}", self.name, self.addr) }
+    }
+}
+
+/// "to Sam Rivera  sam@studio.example, Ada Lindqvist and 3 others", in
+/// `room` columns. An address there's no room for is cut, then left out.
+fn went_to(people: &[Went], room: usize, p: &Palette) -> Vec<Span<'static>> {
+    let shown = few(&people.iter().map(Went::text).collect::<Vec<_>>(), room);
+    let mut rest = shown.as_str();
+    let mut spans = vec![s("to ", fg(p.dim))];
+    for w in people.iter().filter(|w| !w.addr.is_empty()) {
+        let Some(at) = rest.find(&format!("{}  ", w.name)).map(|i| i + w.name.len() + 2) else { continue };
+        let end = rest[at..].find([',', ' ']).map_or(rest.len(), |i| at + i);
+        let addr = &rest[at..end];
+        if addr != w.addr && fmt::width(addr) < 8 {
+            let names: Vec<String> = people.iter().map(|w| w.name.clone()).collect();
+            return vec![s(format!("to {}", few(&names, room)), fg(p.dim))];
+        }
+        spans.push(s(rest[..at].to_string(), fg(p.dim)));
+        spans.push(s(addr.to_string(), fg(p.faint)));
+        rest = &rest[end..];
+    }
+    spans.push(s(rest.to_string(), fg(p.dim)));
+    spans
+}
+
+/// Everyone a message went to, on as many rows as that takes, and `last`
+/// after them. Nobody is split between two rows.
+fn all_went_to(doc: &mut Doc, to: &[Went], cc: &[Went], last: Vec<Span<'static>>, cw: usize, p: &Palette) {
+    let mut items: Vec<Vec<Span<'static>>> = Vec::new();
+    for (lead, list) in [("to ", to), ("cc ", cc)] {
+        for (i, w) in list.iter().enumerate() {
+            let mut item = vec![s(if i == 0 { lead } else { "" }, fg(p.dim)), s(w.name.clone(), fg(p.dim))];
+            if !w.addr.is_empty() {
+                item.extend([s("  ", Style::new()), s(w.addr.clone(), fg(p.faint))]);
+            }
+            if i + 1 < list.len() {
+                item.push(s(",", fg(p.dim)));
+            }
+            items.push(item);
+        }
+    }
+    if to.is_empty() {
+        items.insert(0, vec![s("to nobody yet", fg(p.dim))]);
+    }
+    if !last.is_empty() {
+        items.push(last);
+    }
+    let (mut row, mut col, first) = (Vec::new(), 0, doc.lines.len());
+    for item in items {
+        let w: usize = item.iter().map(|x| fmt::width(&x.content)).sum();
+        // Cc, and the account, stand a little apart.
+        let gap = if item[0].content == "cc " { 2 } else { 1 };
+        if col > 0 && col + gap + w > cw {
+            doc.push(Line::from(std::mem::take(&mut row)));
+            col = 0;
+        }
+        if col > 0 {
+            row.push(s(" ".repeat(gap), Style::new()));
+            col += gap;
+        }
+        if w > cw {
+            let text: String = item.iter().map(|x| x.content.as_ref()).collect();
+            row.push(s(fmt::fit(&text, cw), fg(p.dim)));
+        } else {
+            row.extend(item);
+        }
+        col += w.min(cw);
+    }
+    doc.push(Line::from(row));
+    for c in &mut doc.copies[first + 1..] {
+        c.join = crate::reading::Join::Space;
+    }
+}
+
+/// "Sam Rivera, Ada Lindqvist and 3 others", in `room` columns.
 fn few(names: &[String], room: usize) -> String {
     let others = |n: usize| match n {
         0 => String::new(),
@@ -422,12 +515,11 @@ fn short_header(
     };
     let acct = &st.accounts[m.account];
     let mine = m.is_mine();
-    let name = if mine { "You".to_string() } else { m.from.short().to_string() };
+    let name = st.sender(m);
     let key = if mine { acct.address.to_string() } else { m.from.addr.clone() };
-    let pill = fmt::initials(if mine { st.my_name(m) } else { &name });
-    let pill = s(format!(" {pill} "), pill_style(p, mine, &key));
+    let pill = s(format!(" {} ", fmt::initials(&name)), pill_style(p, mine, &key));
+    let addr = if name == m.from.addr { String::new() } else { m.from.addr.clone() };
     let pill_w = fmt::width(&pill.content) + 1;
-    let addr = if m.from.name.is_empty() { String::new() } else { m.from.addr.clone() };
     doc.push(sender_line(pill, &name, &addr, &m.date, cw_u, p));
     doc.wrapped(doc.lines.len() - 1, pill_w, pill_w, "");
     gap(doc);
@@ -437,14 +529,23 @@ fn short_header(
 
     // Who it went to, the account if the view mixes them, and its labels
     // on the right.
-    let names: Vec<String> =
-        m.to.iter()
-            .chain(&m.cc)
-            .map(|a| if acct.is_me(&a.addr) { "you".to_string() } else { a.short().to_string() })
-            .collect();
+    let mut people = Went::all(st, m.account, m.to.iter().chain(&m.cc));
+    if !mine {
+        // You first, so that which address of yours it came to is never one
+        // of the "others". The full header has them in their order.
+        people.sort_by_key(|w| w.addr.is_empty());
+    }
     let account = if app.mixes_accounts() { account_mark(acct, p, g) } else { Vec::new() };
     let acct_w: usize = account.iter().map(|x| fmt::width(&x.content)).sum();
-    let shortest = few(&names, 18);
+    // Labels leave room for which address of yours it came to.
+    let least = match people.first() {
+        Some(w) if !w.addr.is_empty() => {
+            let others = if people.len() > 1 { fmt::width(" and 99 others") } else { 0 };
+            (fmt::width(&w.text()) + others).min(cw_u / 2).max(18)
+        }
+        _ => 18,
+    };
+    let shortest = few(&people.iter().map(Went::text).collect::<Vec<_>>(), least);
     let label_room = cw_u.saturating_sub(3 + fmt::width(&shortest) + acct_w + 3);
     let mut chips: Vec<Fact> =
         m.labels.iter().map(|l| Fact::text(format!(" {l} "), fg(p.dim).bg(p.sel_idle))).collect();
@@ -459,9 +560,8 @@ fn short_header(
         if chips.is_empty() { (Line::default(), Vec::new()) } else { lay_out(chips, 1, label_room, p) };
     let labels_w: usize = labels.spans.iter().map(|x| fmt::width(&x.content)).sum();
     let recip_room = cw_u.saturating_sub(3 + acct_w + if labels_w > 0 { labels_w + 3 } else { 0 });
-    let to = format!("to {}", few(&names, recip_room));
-    let left_w = fmt::width(&to) + acct_w;
-    let mut row = vec![s(to, fg(p.dim))];
+    let mut row = went_to(&people, recip_room, p);
+    let left_w = row.iter().map(|x| fmt::width(&x.content)).sum::<usize>() + acct_w;
     row.extend(account);
     let mut targets = Vec::new();
     if labels_w > 0 {
@@ -535,10 +635,10 @@ fn full_header(
 ) {
     let acct = &st.accounts[m.account];
     let mine = m.is_mine();
-    let name = if mine { "You".to_string() } else { m.from.short().to_string() };
+    let name = st.sender(m);
     let key = if mine { acct.address.to_string() } else { m.from.addr.clone() };
-    let pill = format!(" {} ", fmt::initials(if mine { st.my_name(m) } else { &name }));
-    let addr = if m.from.name.is_empty() { String::new() } else { m.from.addr.clone() };
+    let pill = format!(" {} ", fmt::initials(&name));
+    let addr = if name == m.from.addr { String::new() } else { m.from.addr.clone() };
     let pill_w = fmt::width(&pill) + 1;
     let left_w = pill_w + fmt::width(&name) + 2 + fmt::width(&addr);
     let (date, fits) = header_date(&m.date, (cw as usize).saturating_sub(left_w + 2));
@@ -565,15 +665,9 @@ fn full_header(
         doc.push(Line::from(s(l, bold(p.accent))));
     }
     doc.wrapped(from, 0, 0, subject);
-    let to = st.people(m.account, &m.to);
-    let mut spans = vec![s(format!("to {}", if to.is_empty() { "nobody yet" } else { &to }), fg(p.dim))];
-    if !m.cc.is_empty() {
-        spans.push(s(format!("  cc {}", st.people(m.account, &m.cc)), fg(p.dim)));
-    }
-    if app.mixes_accounts() {
-        spans.extend(account_mark(acct, p, g));
-    }
-    doc.push(Line::from(spans));
+    let (to, cc) = (Went::all(st, m.account, m.to.iter()), Went::all(st, m.account, m.cc.iter()));
+    let account = if app.mixes_accounts() { account_mark(acct, p, g) } else { Vec::new() };
+    all_went_to(doc, &to, &cc, account, cw as usize, p);
 
     if let Some((note, warn)) = app.outbox_note(m.id) {
         doc.blank();
@@ -939,12 +1033,44 @@ mod tests {
 
     #[test]
     fn long_lists_of_people_shorten() {
-        let names: Vec<String> = ["you", "Ada Lindqvist", "Jonas Weber", "Mei Chen"].map(String::from).to_vec();
-        assert_eq!(few(&names, 80), "you, Ada Lindqvist, Jonas Weber, Mei Chen");
-        assert_eq!(few(&names, 36), "you, Ada Lindqvist and 2 others");
-        assert_eq!(few(&names, 16), "you and 3 others");
+        let names: Vec<String> = ["Sam", "Ada Lindqvist", "Jonas Weber", "Mei Chen"].map(String::from).to_vec();
+        assert_eq!(few(&names, 80), "Sam, Ada Lindqvist, Jonas Weber, Mei Chen");
+        assert_eq!(few(&names, 36), "Sam, Ada Lindqvist and 2 others");
+        assert_eq!(few(&names, 16), "Sam and 3 others");
         assert_eq!(few(&[], 20), "nobody yet");
         assert!(fmt::width(&few(&["Someone With A Very Long Name".into(), "B".into()], 16)) <= 16);
+    }
+
+    #[test]
+    fn your_address_gives_way_before_your_name() {
+        let p = &THEMES[0].p;
+        let went = |name: &str, addr: &str| Went { name: name.into(), addr: addr.into() };
+        let text =
+            |people: &[Went], room| went_to(people, room, p).iter().map(|x| x.content.to_string()).collect::<String>();
+        let me = [went("Sam Rivera", "sam@studio.example")];
+        assert_eq!(text(&me, 40), "to Sam Rivera  sam@studio.example");
+        assert_eq!(text(&me, 22), "to Sam Rivera  sam@studi…");
+        assert_eq!(text(&me, 18), "to Sam Rivera");
+        let many = [went("Ada", ""), went("Sam Rivera", "sam@studio.example"), went("Mei Chen", "")];
+        assert_eq!(text(&many, 60), "to Ada, Sam Rivera  sam@studio.example, Mei Chen");
+        assert_eq!(text(&many, 44), "to Ada and 2 others");
+        assert_eq!(text(&[], 20), "to nobody yet");
+        // The address is the quiet part.
+        let spans = went_to(&many, 60, p);
+        let faint: Vec<&str> =
+            spans.iter().filter(|x| x.style.fg == Some(p.faint)).map(|x| x.content.as_ref()).collect();
+        assert_eq!(faint, ["sam@studio.example"]);
+        // In the full header everyone's there, whole, at any width.
+        for cw in [30, 44, 80] {
+            let mut doc = Doc::default();
+            all_went_to(&mut doc, &many, &me, vec![s("   ● Studio", Style::new())], cw, p);
+            let rows: Vec<String> =
+                doc.lines.iter().map(|l| l.spans.iter().map(|x| x.content.as_ref()).collect()).collect();
+            assert!(rows.iter().all(|r| fmt::width(r) <= cw), "{rows:?}");
+            for want in ["to Ada,", "Mei Chen", "cc Sam Rivera  sam@", "● Studio"] {
+                assert!(rows.iter().any(|r| r.contains(want)), "{want} at {cw}: {rows:?}");
+            }
+        }
     }
 
     #[test]
