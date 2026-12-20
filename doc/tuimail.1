@@ -102,6 +102,13 @@ Every header the message was sent with, in a window that scrolls.
 .BR Shift+arrows ", " Ctrl+A
 Pick several messages; all of them here.
 .TP
+.B Alt+A
+Put a cursor in the message, to select text with: Enter starts and Enter
+copies, Esc stops. Dragging with the mouse copies as well, and so do two
+clicks on a word or three on a paragraph. It goes to the system's clipboard
+.RB ( pbcopy ", " wl-copy ", " xclip " or " xsel ),
+or over SSH to the terminal's.
+.TP
 .BR F2 ", " F3 ", " F4
 The next theme, icon set, colour depth.
 .TP

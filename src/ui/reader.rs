@@ -4,7 +4,7 @@
 
 use ratatui::{
     buffer::Buffer,
-    layout::Rect,
+    layout::{Position, Rect},
     style::{Modifier, Style},
     text::{Line, Span},
 };
@@ -22,12 +22,18 @@ use super::{account_color, bold, fg, fmt, is_mono, italic, paint, pill_style};
 use crate::app::{App, Target};
 use crate::data::{Account, Message, Role, Store};
 use crate::glyphs::Glyphs;
+use crate::reading::Page;
 use crate::theme::{Palette, Theme};
 
 pub struct ReaderOut {
     pub max: u16,
-    pub page: u16,
+    /// How far a page at a time goes.
+    pub step: u16,
     pub hits: Vec<(Rect, Target)>,
+    /// The rows, for selecting text in them.
+    pub page: Page,
+    /// The cursor in the text, if there is one and it's in sight.
+    pub cursor: Option<Position>,
 }
 
 pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme, g: &Glyphs) -> ReaderOut {
@@ -37,7 +43,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme, g: &Glyphs
         let msg = "No message selected";
         let x = area.x + area.width.saturating_sub(fmt::width(msg) as u16) / 2;
         paint::put(buf, area, x, area.y + area.height / 2, msg, italic(p.faint));
-        return ReaderOut { max: 0, page: 1, hits: Vec::new() };
+        return ReaderOut { max: 0, step: 1, hits: Vec::new(), page: Page::default(), cursor: None };
     };
     let st = &app.store;
     // Sealed mail reads as what was inside, once it's open.
@@ -65,6 +71,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme, g: &Glyphs
     } else {
         short_header(&mut doc, m, st, p, g, cw, app, &inline, tight);
     }
+    let header = doc.lines.len();
     invite_card(&mut doc, app, m.id, p, g, cw);
     match &html {
         Some(d) => {
@@ -111,6 +118,26 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme, g: &Glyphs
             });
         }
     }
+    let area_of_text = Rect::new(cx, top, clip.width, h).intersection(area);
+    let page = Page { lines: doc.lines, copies: doc.copies, body: header, area: area_of_text, top: scroll as usize };
+    let mut cursor = None;
+    if let Some(sel) = app.read.on(id, &page) {
+        // A column of the text, as one of the screen's.
+        let x = |col: usize| cx.saturating_add(col.min(clip.width as usize) as u16);
+        if let Some((from, to)) = sel.range() {
+            for i in 0..h {
+                if let Some((a, b)) = page.lit(scroll as usize + i as usize, from, to) {
+                    let r = Rect::new(x(a), top + i, x(b) - x(a), 1).intersection(clip);
+                    buf.set_style(r, fg(p.sel_fg).bg(p.sel_bg));
+                }
+            }
+        }
+        cursor = sel.cursor().filter(|(row, _)| (scroll as usize..scroll as usize + h as usize).contains(row)).map(
+            |(row, col)| {
+                Position::new(x(col).min(clip.right().saturating_sub(1)), top + (row - scroll as usize) as u16)
+            },
+        );
+    }
     if scroll < max {
         paint::put_right(
             buf,
@@ -121,7 +148,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, theme: &Theme, g: &Glyphs
             fg(p.faint),
         );
     }
-    ReaderOut { max, page: h.saturating_sub(2).max(1), hits }
+    ReaderOut { max, step: h.saturating_sub(2).max(1), hits, page, cursor }
 }
 
 fn s(text: impl Into<String>, style: Style) -> Span<'static> {
@@ -167,6 +194,7 @@ fn attached_pictures(
                 let first = doc.lines.len();
                 for _ in 0..rows {
                     doc.push_with(Line::default(), vec![(0, cols, Target::Attachment(i))]);
+                    doc.copied_as("");
                 }
                 doc.pictures.push(rich::Slot { line: first, col: 0, rows, key });
                 caption(doc, name);
@@ -398,8 +426,10 @@ fn short_header(
     let key = if mine { acct.address.to_string() } else { m.from.addr.clone() };
     let pill = fmt::initials(if mine { st.my_name(m) } else { &name });
     let pill = s(format!(" {pill} "), pill_style(p, mine, &key));
+    let pill_w = fmt::width(&pill.content) + 1;
     let addr = if m.from.name.is_empty() { String::new() } else { m.from.addr.clone() };
     doc.push(sender_line(pill, &name, &addr, &m.date, cw_u, p));
+    doc.wrapped(doc.lines.len() - 1, pill_w, pill_w, "");
     gap(doc);
 
     let subject = if m.subject.trim().is_empty() { "(no subject)" } else { &m.subject };
@@ -486,7 +516,7 @@ fn short_header(
     let (line, targets) = lay_out(facts, 3, cw_u, p);
     doc.push_with(line, targets);
     gap(doc);
-    doc.push(Line::from(s(g.rule.repeat(cw_u / fmt::width(g.rule).max(1)), fg(p.rule))));
+    doc.push_decor(Line::from(s(g.rule.repeat(cw_u / fmt::width(g.rule).max(1)), fg(p.rule))));
     doc.blank();
 }
 
@@ -509,7 +539,8 @@ fn full_header(
     let key = if mine { acct.address.to_string() } else { m.from.addr.clone() };
     let pill = format!(" {} ", fmt::initials(if mine { st.my_name(m) } else { &name }));
     let addr = if m.from.name.is_empty() { String::new() } else { m.from.addr.clone() };
-    let left_w = fmt::width(&pill) + 1 + fmt::width(&name) + 2 + fmt::width(&addr);
+    let pill_w = fmt::width(&pill) + 1;
+    let left_w = pill_w + fmt::width(&name) + 2 + fmt::width(&addr);
     let (date, fits) = header_date(&m.date, (cw as usize).saturating_sub(left_w + 2));
     let mut first = vec![
         s(pill, pill_style(p, mine, &key)),
@@ -523,14 +554,17 @@ fn full_header(
         first.push(s(date.clone(), fg(p.dim)));
     }
     doc.push(Line::from(first));
+    doc.wrapped(doc.lines.len() - 1, pill_w, pill_w, "");
     if !fits {
         doc.push(Line::from(vec![s("     ", Style::new()), s(date, fg(p.dim))]));
     }
     doc.blank();
     let subject = if m.subject.trim().is_empty() { "(no subject)" } else { &m.subject };
+    let from = doc.lines.len();
     for l in fmt::wrap(subject, cw as usize) {
         doc.push(Line::from(s(l, bold(p.accent))));
     }
+    doc.wrapped(from, 0, 0, subject);
     let to = st.people(m.account, &m.to);
     let mut spans = vec![s(format!("to {}", if to.is_empty() { "nobody yet" } else { &to }), fg(p.dim))];
     if !m.cc.is_empty() {
@@ -634,7 +668,7 @@ fn full_header(
         doc.push_with(Line::from(line), targets);
     }
     doc.blank();
-    doc.push(Line::from(s(g.rule.repeat(cw as usize / fmt::width(g.rule).max(1)), fg(p.rule))));
+    doc.push_decor(Line::from(s(g.rule.repeat(cw as usize / fmt::width(g.rule).max(1)), fg(p.rule))));
     doc.blank();
 }
 
@@ -658,9 +692,11 @@ fn invite_card(doc: &mut Doc, app: &App, id: usize, p: &Palette, g: &Glyphs, cw:
     let bar = || s(format!("{} ", g.bar), fg(colour));
     let room = (cw as usize).saturating_sub(3);
     let line = |doc: &mut Doc, text: &str, style: Style| {
+        let from = doc.lines.len();
         for piece in fmt::wrap(text, room) {
             doc.push(Line::from(vec![bar(), s(piece, style)]));
         }
+        doc.wrapped(from, fmt::width(g.bar) + 1, fmt::width(g.bar) + 1, text);
     };
     line(doc, &inv.heading(), bold(colour));
     let title = if inv.summary.is_empty() { "(no title)" } else { inv.summary.as_str() };
@@ -797,6 +833,7 @@ fn body(doc: &mut Doc, m: &Message, theme: &Theme, g: &Glyphs, cw: usize, fold: 
             spans.push(s(more, fg(p.link)));
             spans.push(s(" · Enter shows them", fg(p.faint)));
             doc.push_with(Line::from(spans), vec![(col, w, Target::Unfold)]);
+            doc.copied_as("[…]");
             skip = hidden - 1;
             continue;
         }
@@ -818,13 +855,15 @@ fn body(doc: &mut Doc, m: &Message, theme: &Theme, g: &Glyphs, cw: usize, fold: 
         } else {
             fg(p.fg)
         };
+        let from = doc.lines.len();
+        let bars = level * (fmt::width(g.quote) + 1);
         for piece in pieces {
             let mut spans: Vec<Span<'static>> = (0..level).map(|_| s(format!("{} ", g.quote), bar)).collect();
-            let col = (level * (fmt::width(g.quote) + 1)) as u16;
-            let (more, targets) = words(&piece, col, base, p, &notes);
+            let (more, targets) = words(&piece, bars as u16, base, p, &notes);
             spans.extend(more);
             doc.push_with(Line::from(spans), targets);
         }
+        doc.wrapped(from, bars, bars, text);
     }
     if left > 0 {
         doc.blank();

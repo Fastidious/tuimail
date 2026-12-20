@@ -19,7 +19,7 @@ use ratatui::{
     style::{Color, Modifier, Style},
 };
 
-use crate::app::{App, Divider, Hits};
+use crate::app::{App, Divider, Focus, Hits};
 use crate::color;
 use crate::glyphs::{Glyphs, glyphs};
 use crate::theme::Palette;
@@ -88,10 +88,15 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App) -> Option<Position> {
     app.list_offset = out.offset;
     app.list_page = out.page;
 
+    // What's selected in the message goes when you leave it.
+    if app.focus != Focus::Reader {
+        app.read.sel = None;
+    }
     let out = reader::render(buf, reader, app, theme, &g);
     app.hits.reader = out.hits;
     app.reader_max = out.max;
-    app.reader_page = out.page;
+    app.reader_page = out.step;
+    app.read.lay(app.sel, out.page);
     app.reader_scroll = app.reader_scroll.min(out.max);
 
     match app.drag {
@@ -102,7 +107,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App) -> Option<Position> {
 
     chrome::status(buf, status, app, theme, &g);
 
-    let mut cursor = None;
+    let mut cursor = out.cursor;
     if app.compose.is_some() {
         scrim(buf, body, p);
         cursor = compose::render(buf, body, app, p, &g);
@@ -272,7 +277,7 @@ pub(crate) fn put_hits(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::app::{Focus, Options, Settings};
+    use crate::app::{Options, Settings};
     use crate::color::Depth;
     use crate::glyphs::IconSet;
     use crate::keys::{Action, Keymap};

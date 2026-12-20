@@ -58,13 +58,18 @@ pub struct Fix {
     pub sel: usize,
 }
 
-/// What was last cut or copied while writing. It's there for the next
-/// message too.
+/// What was last cut or copied. It's there for the next message too.
 #[derive(Default)]
 pub struct Clip {
     text: String,
     /// The last key cut something: another cut right after it adds to that.
     growing: bool,
+    /// What's being cut was selected, so it's for the system's clipboard
+    /// too. Cutting to the end of a line is mostly editing, and leaves what
+    /// you have there alone.
+    meant: bool,
+    /// There's something new in it that the system's clipboard is owed.
+    owed: bool,
 }
 
 impl Clip {
@@ -73,14 +78,22 @@ impl Clip {
     }
 
     pub fn copy(&mut self, text: String) {
-        *self = Clip { text, growing: false };
+        *self = Clip { text, ..Default::default() };
     }
 
-    fn cut(&mut self, text: &str) {
+    fn cut(&mut self, text: &str, selected: bool) {
         if !std::mem::replace(&mut self.growing, true) {
             self.text.clear();
+            self.meant = false;
         }
         self.text.push_str(text);
+        self.meant |= selected;
+        self.owed = self.meant;
+    }
+
+    /// What was just cut, if the system's clipboard should have it.
+    pub fn take_owed(&mut self) -> Option<String> {
+        std::mem::take(&mut self.owed).then(|| self.text.clone())
     }
 
     /// Something else was done: the next cut starts anew.
@@ -708,8 +721,9 @@ impl Compose {
         if ctrl && let Some(text) = self.editor() {
             match k.code {
                 KeyCode::Char('k') => {
+                    let selected = text.selection().is_some();
                     if let Some(cut) = text.cut() {
-                        clip.cut(&cut);
+                        clip.cut(&cut, selected);
                         self.touched();
                         self.typing = true;
                         self.suggest(contacts);

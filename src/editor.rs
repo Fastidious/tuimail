@@ -22,7 +22,7 @@ fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
-fn word_left(chars: &[char], mut i: usize) -> usize {
+pub(crate) fn word_left(chars: &[char], mut i: usize) -> usize {
     while i > 0 && !is_word(chars[i - 1]) {
         i -= 1;
     }
@@ -32,7 +32,7 @@ fn word_left(chars: &[char], mut i: usize) -> usize {
     i
 }
 
-fn word_right(chars: &[char], mut i: usize) -> usize {
+pub(crate) fn word_right(chars: &[char], mut i: usize) -> usize {
     while i < chars.len() && !is_word(chars[i]) {
         i += 1;
     }

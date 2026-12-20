@@ -385,11 +385,35 @@ says which version this is.
 - **F2** next theme · **F3** icon set · **F4** colour depth
 - **F7** next misspelt word, while writing
 - **Shift+↑ ↓** picks several · **Ctrl+A** picks them all
+- **Alt+A** puts a cursor in the message to select text with; see [Copying text](#copying-text)
 
 In threaded view, actions apply to the whole conversation. Actions without
 a key of their own (account settings, unsubscribe, spam, PGP keys and
 others) are listed at the end of **F1** and found by name in **Ctrl+K**;
 any of them can be given a key in `[keys]`.
+
+### Copying text
+
+Drag over a message to select text: it's copied when you let go, ready to
+paste in any app. Two clicks take a word, so a code or an address comes out
+whole and without the brackets or full stop around it, and three take the
+paragraph. Dragging past the edge scrolls. The header can be selected too.
+
+By keys, **Alt+A** puts a cursor in the message. Go to where you want to start
+and press **Enter**, go to the end and press **Enter** again to copy.
+**Shift** and the arrows select straight away, **Ctrl+A** takes the whole
+text, **Alt+A** and **Alt+6** work as they do while writing, and **Esc**
+stops. *Select text* is in **Ctrl+K** as well.
+
+Text is copied as it was written: lines that were only broken to fit your
+window are put back together, and quote bars and rules are left out. Quotes
+that are folded away are copied as […].
+
+Copied text goes to the system's clipboard, with `pbcopy` on a Mac and
+`wl-copy`, `xclip` or `xsel` on Linux, whichever is installed. Over SSH, or
+with none of those, tuimail asks your terminal to do it (OSC 52), through tmux
+if you're in one. Ghostty, kitty, WezTerm, foot and iTerm2 can, though some
+have to be allowed to; Apple's Terminal can't.
 
 ### Writing
 
@@ -432,8 +456,10 @@ asks for it (Reply-To), or else to its sender.
   selected.
 - **Ctrl+K** cuts what's selected, or else from the cursor to the end of the
   line; pressed again, it adds to what it cut. **Alt+6** copies, and
-  **Ctrl+U** pastes, in this message or another. That's kept inside tuimail;
-  your terminal's own paste works too.
+  **Ctrl+U** pastes what was last cut or copied in tuimail, in this message or
+  another. What you select and then cut or copy goes to the system's clipboard
+  too; cutting to the end of a line leaves that alone. Your terminal's own
+  paste brings in text from other apps.
 - **Ctrl+A** and **Ctrl+E** go to the start and end of the line, and
   **Ctrl+W** deletes the word before the cursor. **Ctrl+Z** in the text takes
   any change back.
@@ -503,7 +529,8 @@ nothing is fetched until you open one. It never happens by itself.
 Click to select, double-click to open, scroll what's under the pointer.
 **Ctrl+click** and **Shift+click** pick several. Drag the edge of the
 folders or the top of the reader to resize. Links, attachments and folded
-quotes in a message can be clicked.
+quotes in a message can be clicked, and dragging over its text
+[copies it](#copying-text).
 
 ## Themes
 

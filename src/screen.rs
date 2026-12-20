@@ -205,7 +205,7 @@ pub fn tidy(buf: &mut Buffer) {
 }
 
 /// A cell's text without what can't be seen, if there's any of that in it.
-fn visible(symbol: &str) -> Option<String> {
+pub fn visible(symbol: &str) -> Option<String> {
     let first = symbol.chars().next()?;
     // The flags of Scotland and others are spelt out in invisible letters.
     let flag = first == '\u{1f3f4}';

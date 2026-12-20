@@ -81,6 +81,8 @@ pub enum Scope {
     Main,
     /// The compose window.
     Compose,
+    /// Wherever there's text: the message being read and the compose window.
+    Text,
 }
 
 impl Action {
@@ -302,9 +304,8 @@ impl Action {
             | Action::SignOnly
             | Action::LookupKeys
             | Action::FixSpelling
-            | Action::SelectText
-            | Action::CopyText
             | Action::WritingPalette => Scope::Compose,
+            Action::SelectText | Action::CopyText => Scope::Text,
             _ => Scope::Main,
         }
     }
@@ -471,7 +472,8 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+g", Action::SignOnly),
     // Ctrl+K deletes to the end of the line there.
     ("ctrl+x", Action::WritingPalette),
-    // As in nano. Ctrl+K cuts and Ctrl+U pastes: the editor's own keys.
+    // As in nano. While writing, Ctrl+K cuts and Ctrl+U pastes: the
+    // editor's own keys.
     ("alt+a", Action::SelectText),
     ("alt+6", Action::CopyText),
     ("f5", Action::Sync),
@@ -535,7 +537,7 @@ impl Keymap {
     pub fn lookup(&self, key: Key, in_compose: bool) -> Option<Action> {
         self.binds.iter().find_map(|(k, a)| {
             let ok = match a.scope() {
-                Scope::Global => true,
+                Scope::Global | Scope::Text => true,
                 Scope::Main => !in_compose,
                 Scope::Compose => in_compose,
             };
@@ -554,7 +556,8 @@ impl Keymap {
 }
 
 fn overlaps(a: Scope, b: Scope) -> bool {
-    a == b || a == Scope::Global || b == Scope::Global
+    let everywhere = |s| matches!(s, Scope::Global | Scope::Text);
+    a == b || everywhere(a) || everywhere(b)
 }
 
 #[cfg(test)]

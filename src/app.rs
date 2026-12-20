@@ -24,7 +24,7 @@ use crate::ui::fmt::{self, Bucket, bucket};
 const SLEPT: Duration = Duration::from_secs(20);
 const READ_DWELL: Duration = Duration::from_millis(1200);
 const TOAST_FOR: Duration = Duration::from_millis(2600);
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+pub(crate) const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const AUTOSAVE_AFTER: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -179,6 +179,8 @@ const SECTIONS: &[(&str, &[Action])] = &[
             Action::LoadPictures,
             Action::FullHeader,
             Action::AllHeaders,
+            Action::SelectText,
+            Action::CopyText,
             Action::SearchServer,
         ],
     ),
@@ -417,8 +419,10 @@ pub struct App {
     pub drag: Option<Divider>,
     /// Where in which field's text the pointer went down.
     text_drag: Option<(Field, Place)>,
-    /// Cut or copied while writing.
-    clip: Clip,
+    /// Cut while writing, or copied anywhere.
+    pub(crate) clip: Clip,
+    /// The text of the message being read, and what's selected in it.
+    pub read: crate::reading::Reader,
     pub toast: Option<(String, Instant, bool)>,
     pub dwell: Option<Instant>,
     pub last_click: Option<(Instant, usize)>,
@@ -529,6 +533,7 @@ impl App {
             drag: None,
             text_drag: None,
             clip: Clip::default(),
+            read: Default::default(),
             toast: None,
             dwell: None,
             last_click: None,
@@ -956,6 +961,9 @@ impl App {
             self.woke();
         }
         self.clocks = Some((wall, mono));
+        if self.overlay.is_none() && self.compose.is_none() {
+            self.drag_on();
+        }
         self.after_crashes();
         if let Some(t) = self.dwell
             && t.elapsed() >= READ_DWELL
@@ -1154,6 +1162,8 @@ impl App {
                 }
             }
             Action::Sync => self.check_mail(),
+            // With a cursor in the message, its text is what's here.
+            Action::SelectAll if self.select_whole_message() => {}
             Action::SelectAll => self.mark_all(),
             Action::MarkAllRead => self.mark_all_read(),
             Action::Spam => self.spam(true),
@@ -1203,20 +1213,14 @@ impl App {
             Action::SignOnly => self.toggle_sign(),
             Action::LookupKeys => self.lookup_keys(),
             Action::FixSpelling => self.fix_spelling(),
-            Action::SelectText => {
-                if let Some(c) = self.compose.as_deref_mut() {
-                    c.toggle_select();
-                }
-            }
+            Action::SelectText => match self.compose.as_deref_mut() {
+                Some(c) => c.toggle_select(),
+                None => self.select_in_message(),
+            },
+            Action::CopyText if self.compose.is_none() => self.copy_from_message(),
             Action::CopyText => match self.compose.as_deref_mut().and_then(Compose::copy) {
-                Some(text) => {
-                    self.clip.copy(text);
-                    self.toast("Copied · Ctrl+U pastes it");
-                }
-                None => match self.keymap.hint(Action::SelectText) {
-                    k if k.is_empty() => self.toast("Nothing is selected"),
-                    k => self.toast(format!("Nothing is selected · {k} starts")),
-                },
+                Some(text) => self.copy_out(text, "Copied · Ctrl+U pastes it".into()),
+                None => self.nothing_selected(),
             },
             Action::CheckSpelling => {
                 self.settings.spelling = !self.settings.spelling;
@@ -1342,6 +1346,8 @@ impl App {
             Action::RemoveAccount => self.live.is_some(),
             Action::OpenText => here.is_some_and(|m| !m.body.is_empty()),
             Action::AllHeaders => here.is_some(),
+            Action::SelectText => self.compose.is_some() || here.is_some(),
+            Action::CopyText => self.compose.is_some() || self.read.sel.is_some_and(|s| s.range().is_some()),
             _ => true,
         }
     }
@@ -1360,7 +1366,7 @@ impl App {
             Action::SignOnly => on(draft?.sign || draft?.encrypt),
             Action::HtmlDefault => parts(self.settings.send_html),
             Action::CheckSpelling => on(self.settings.spelling),
-            Action::SelectText => on(draft?.selecting()),
+            Action::SelectText => on(draft.map_or(self.read.sel.is_some_and(|s| s.started()), |c| c.selecting())),
             Action::ToggleHtml if self.settings.prefer_html => "HTML",
             Action::ToggleHtml => "text",
             Action::Star | Action::ToggleRead => {
@@ -1697,6 +1703,9 @@ impl App {
         if nothing {
             self.toast("Nothing to paste yet · Ctrl+K cuts");
         }
+        if let Some(text) = self.clip.take_owed() {
+            crate::clipboard::put(&text, &mut self.notices);
+        }
     }
 
     // ── palette & pickers ────────────────────────────────────────────────
@@ -1730,6 +1739,10 @@ impl App {
         for (section, actions) in SECTIONS {
             for &a in *actions {
                 if (a.scope() == Scope::Compose && !writing) || !self.offered(a) {
+                    continue;
+                }
+                // Those for any text are in both sections.
+                if a.scope() == Scope::Text && writing != (*section == SECTIONS[0].0) {
                     continue;
                 }
                 if let Some((s, hits)) = fuzzy::score(q, a.label()) {
@@ -1983,7 +1996,7 @@ impl App {
         self.toast(format!("Attached {name}"));
     }
 
-    fn open_target(&mut self, t: Target) {
+    pub(crate) fn open_target(&mut self, t: Target) {
         let Some(id) = self.sel else { return };
         match t {
             Target::Link(url) => {
@@ -2224,6 +2237,9 @@ impl App {
         }
         if in_compose {
             self.key_compose(&ev);
+            return;
+        }
+        if self.focus == Focus::Reader && self.key_reading(&ev) {
             return;
         }
         let plain = (ev.modifiers - KeyModifiers::SHIFT).is_empty();
@@ -2559,6 +2575,9 @@ impl App {
         };
         let none = KeyModifiers::empty();
 
+        if self.overlay.is_some() || self.compose.is_some() {
+            self.read.let_go();
+        }
         if self.overlay.is_some() {
             if down {
                 if let Some(&(_, i)) = self.hits.overlay.iter().find(|(r, _)| r.contains(pos)) {
@@ -2684,12 +2703,11 @@ impl App {
                     self.last_click = Some((Instant::now(), id));
                     return;
                 }
-                if let Some((_, t)) = self.hits.reader.iter().find(|(r, _)| r.contains(pos)).cloned() {
-                    self.open_target(t);
-                    return;
-                }
                 if self.hits.reader_area.contains(pos) {
-                    self.focus = Focus::Reader;
+                    // Links and such open as the button comes up, so that
+                    // text can be selected from there.
+                    let target = self.hits.reader.iter().find(|(r, _)| r.contains(pos)).map(|(_, t)| t.clone());
+                    self.press_message(pos, target);
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) => match self.drag {
@@ -2704,13 +2722,15 @@ impl App {
                         self.list_pct = pct.clamp(20, 80);
                     }
                 }
-                None => {}
+                None => self.drag_message(pos),
             },
             MouseEventKind::Up(MouseButton::Left) => match self.drag.take() {
                 Some(Divider::Sidebar) => self.chose("folders_width"),
                 Some(Divider::List) => self.chose("list_height"),
-                None => {}
+                None => self.release_message(),
             },
+            // The button came up where the terminal couldn't tell.
+            MouseEventKind::Moved => self.release_message(),
             _ if scroll != 0 => {
                 if self.hits.reader_area.contains(pos) {
                     self.scroll_reader(3 * scroll);
@@ -3012,10 +3032,16 @@ pub(crate) mod tests {
 
     #[test]
     fn palette_sections() {
-        // Every action has one place, bar the palette itself.
+        // Every action has one place, bar the palette itself, and those for
+        // any text: they have one for reading and one for writing.
         for a in Action::ALL {
             let places = SECTIONS.iter().flat_map(|(_, v)| v.iter()).filter(|&&b| b == a).count();
-            assert_eq!(places, usize::from(!matches!(a, Action::Palette | Action::WritingPalette)), "{a:?}");
+            let want = match a {
+                Action::Palette | Action::WritingPalette => 0,
+                _ if a.scope() == Scope::Text => 2,
+                _ => 1,
+            };
+            assert_eq!(places, want, "{a:?}");
         }
         let headings = |a: &App, q: &str| {
             let mut v: Vec<&str> = a.palette_items(q).iter().map(|i| i.group).collect();
@@ -3032,10 +3058,17 @@ pub(crate) mod tests {
         assert!(found.iter().filter(|i| i.group == "Actions").count() > 3);
         assert_eq!(headings(&a, "key").iter().filter(|g| **g == "Actions").count(), 1);
         assert!(matches!(a.palette_items("archive")[0].cmd, Cmd::Run(Action::Archive)));
+        let at = |a: &App, want: Action| -> Vec<&str> {
+            let items = a.palette_items("");
+            items.iter().filter(|i| matches!(i.cmd, Cmd::Run(b) if b == want)).map(|i| i.group).collect()
+        };
+        assert_eq!(at(&a, Action::SelectText), ["Read"]);
+        assert!(at(&a, Action::CopyText).is_empty(), "nothing is selected");
         // What the draft can do comes first while writing, and only then.
         press(&mut a, "ctrl+n");
         assert_eq!(headings(&a, "")[..2], ["This draft", "Write"]);
         assert!(matches!(a.palette_items("")[0].cmd, Cmd::Run(Action::Send)));
+        assert_eq!((at(&a, Action::SelectText), at(&a, Action::CopyText)), (vec!["This draft"], vec!["This draft"]));
     }
 
     #[test]
@@ -3195,6 +3228,32 @@ pub(crate) mod tests {
         press(&mut a, "ctrl+home");
         press(&mut a, "ctrl+k");
         assert_eq!((body(&a).as_str(), a.clip.text()), ("\nthreeone", " two"));
+
+        // What was selected is for the system's clipboard too. Cutting to
+        // the end of a line leaves that alone, unless it adds to some.
+        let mut clip = Clip::default();
+        let mut key = |a: &mut App, spec: &str| {
+            let k = Key::parse(spec).unwrap();
+            let c = a.compose.as_mut().unwrap();
+            c.handle(&KeyEvent::new(k.code, k.mods), &[], &mut clip);
+            clip.take_owed()
+        };
+        let mut w = writing("one two");
+        press(&mut w, "enter");
+        type_text(&mut w, "three");
+        press(&mut w, "ctrl+home");
+        assert_eq!(key(&mut w, "ctrl+k"), None);
+        assert_eq!(key(&mut w, "ctrl+k"), None);
+        clip.settle();
+        let mut key = |a: &mut App, spec: &str| {
+            let k = Key::parse(spec).unwrap();
+            let c = a.compose.as_mut().unwrap();
+            c.handle(&KeyEvent::new(k.code, k.mods), &[], &mut clip);
+            clip.take_owed()
+        };
+        assert_eq!(key(&mut w, "shift+right"), None);
+        assert_eq!(key(&mut w, "ctrl+k").as_deref(), Some("t"));
+        assert_eq!(key(&mut w, "ctrl+k").as_deref(), Some("three"));
 
         // Copied, into the subject, where a line break is a space; what's
         // selected there makes way for it. The same with the terminal's paste.

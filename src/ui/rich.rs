@@ -11,13 +11,16 @@ use super::{bold, fg, fmt, is_mono, italic, paint};
 use crate::app::Target;
 use crate::glyphs::Glyphs;
 use crate::html::{self, BOLD, CODE, DIM, ITALIC, Kind, Picture, Run, STRIKE, Table, UNDER, WARN};
+use crate::reading::{Copies, Join};
 use crate::theme::{Palette, Theme};
 
-/// Lines plus, for each, the clickable spans on it: (column, width, target).
+/// Lines plus, for each, the clickable spans on it (column, width, target)
+/// and how it's copied.
 #[derive(Default)]
 pub(super) struct Doc {
     pub lines: Vec<Line<'static>>,
     pub targets: Vec<Vec<(u16, u16, Target)>>,
+    pub copies: Vec<Copies>,
     /// Pictures drawn over the text: (first line, column, rows, which).
     pub pictures: Vec<Slot>,
 }
@@ -31,12 +34,40 @@ pub(super) struct Slot {
 
 impl Doc {
     pub fn push(&mut self, l: Line<'static>) {
-        self.lines.push(l);
-        self.targets.push(Vec::new());
+        self.push_with(l, Vec::new());
     }
     pub fn push_with(&mut self, l: Line<'static>, t: Vec<(u16, u16, Target)>) {
         self.lines.push(l);
         self.targets.push(t);
+        self.copies.push(Copies::default());
+    }
+    /// A line that's only there to be looked at.
+    pub fn push_decor(&mut self, l: Line<'static>) {
+        self.push(l);
+        self.copied_as("");
+    }
+    /// The last line is copied as this, whatever of it is selected.
+    pub fn copied_as(&mut self, text: &'static str) {
+        if let Some(c) = self.copies.last_mut() {
+            c.instead = Some(text);
+        }
+    }
+    /// The lines from `from` on are `source` wrapped. Their first `decor`
+    /// columns (quote bars) aren't text, and neither is anything before
+    /// `lead` after the first, where they were indented to match.
+    pub fn wrapped(&mut self, from: usize, decor: usize, lead: usize, source: &str) {
+        if let [only] = &mut self.copies[from..] {
+            only.decor = decor as u16;
+            return;
+        }
+        let rows: Vec<String> = self.lines[from..]
+            .iter()
+            .map(|l| fmt::skip_cols(&l.spans.iter().map(|s| s.content.as_ref()).collect::<String>(), lead))
+            .collect();
+        for (i, (c, join)) in self.copies[from..].iter_mut().zip(fmt::joins(source, &rows)).enumerate() {
+            c.decor = if i == 0 || join == Join::Break { decor } else { lead } as u16;
+            c.join = join;
+        }
     }
     pub fn blank(&mut self) {
         self.push(Line::default());
@@ -85,7 +116,9 @@ pub(super) fn body(out: &mut Doc, d: &html::Doc, c: &Ctx<'_>) {
         if indent > 0 {
             lead.push(s(" ".repeat(indent), Style::new()));
         }
-        let lead_w = level * (fmt::width(c.g.quote) + 1) + indent;
+        let bars = level * (fmt::width(c.g.quote) + 1);
+        let lead_w = bars + indent;
+        let from = out.lines.len();
         let avail = c.width.saturating_sub(lead_w).max(8);
         let base = if level > 0 { quote } else { fg(p.fg) };
         match &b.kind {
@@ -94,10 +127,14 @@ pub(super) fn body(out: &mut Doc, d: &html::Doc, c: &Ctx<'_>) {
                     out.push(Line::from(lead.clone()));
                 }
             }
-            Kind::Para => lines(out, &lead, lead_w, &html::wrap(&b.runs, avail), base, p),
+            Kind::Para => {
+                lines(out, &lead, lead_w, &html::wrap(&b.runs, avail), base, p);
+                out.wrapped(from, bars, lead_w, &html::plain(&b.runs));
+            }
             Kind::Heading(n) => {
                 let style = if *n <= 2 { bold(p.accent) } else { bold(p.strong) };
                 lines(out, &lead, lead_w, &html::wrap(&b.runs, avail), style, p);
+                out.wrapped(from, bars, lead_w, &html::plain(&b.runs));
             }
             Kind::Item(n) => {
                 let mark = match n {
@@ -111,23 +148,31 @@ pub(super) fn body(out: &mut Doc, d: &html::Doc, c: &Ctx<'_>) {
                     pre.push(if i == 0 { s(mark.clone(), fg(p.dim)) } else { s(" ".repeat(mw), Style::new()) });
                     lines(out, &pre, lead_w + mw, std::slice::from_ref(l), base, p);
                 }
+                out.wrapped(from, bars, lead_w + mw, &html::plain(&b.runs));
             }
             Kind::Pre => {
                 let code = fg(code_colour(p));
                 for raw in html::plain(&b.runs).split('\n') {
                     let run = [Run { text: raw.replace('\t', "    "), style: 0, link: None }];
                     let cut = cut_lines(&run, avail);
+                    let first = out.lines.len();
                     lines(out, &lead, lead_w, &cut, code, p);
+                    for c in &mut out.copies[first + 1..] {
+                        *c = Copies { decor: lead_w as u16, join: Join::Exact, instead: None };
+                    }
                 }
             }
             Kind::Rule => {
                 let n = avail / fmt::width(c.g.rule).max(1);
                 let mut l = lead.clone();
                 l.push(s(c.g.rule.repeat(n), fg(p.rule)));
-                out.push(Line::from(l));
+                out.push_decor(Line::from(l));
             }
             Kind::Picture(pic) => picture(out, &lead, lead_w, avail, pic, c),
             Kind::Table(t) => table(out, &lead, lead_w, avail, t, base, p),
+        }
+        for c in &mut out.copies[from..] {
+            c.decor = c.decor.max(bars as u16);
         }
         first = false;
     }
@@ -239,6 +284,7 @@ fn picture(out: &mut Doc, lead: &[Span<'static>], lead_w: usize, avail: usize, p
             for _ in 0..rows {
                 let targets = pic.link.iter().map(|l| (lead_w as u16, cols, Target::Link(l.to_string()))).collect();
                 out.push_with(Line::from(lead.to_vec()), targets);
+                out.copied_as("");
             }
             out.pictures.push(Slot { line: first, col: lead_w as u16, rows, key });
         }
@@ -353,7 +399,7 @@ fn table(out: &mut Doc, lead: &[Span<'static>], lead_w: usize, avail: usize, t: 
             let mut spans = lead.to_vec();
             let rule = if head { "─" } else { "┄" };
             spans.push(s(rule.repeat(total), fg(p.rule)));
-            out.push(Line::from(spans));
+            out.push_decor(Line::from(spans));
         }
     }
 }
@@ -373,7 +419,9 @@ fn stacked(out: &mut Doc, lead: &[Span<'static>], lead_w: usize, avail: usize, t
             if html::plain(&runs).trim().is_empty() {
                 continue;
             }
+            let from = out.lines.len();
             lines(out, lead, lead_w, &html::wrap(&runs, avail), base, p);
+            out.wrapped(from, 0, lead_w, &html::plain(&runs));
         }
     }
 }

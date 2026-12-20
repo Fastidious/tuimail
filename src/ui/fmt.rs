@@ -3,6 +3,8 @@
 use chrono::{DateTime, Datelike, Local};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::reading::Join;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Bucket {
     Today,
@@ -247,9 +249,55 @@ pub fn wrap(line: &str, width: usize) -> Vec<String> {
     out
 }
 
+/// How each of `rows`, which are `source` wrapped, follows from the one
+/// before it: after a break that was there, a space, or inside a word.
+pub fn joins(source: &str, rows: &[String]) -> Vec<Join> {
+    let mut src = source.chars().peekable();
+    let mut fresh = true;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let text = row.trim();
+        let (mut space, mut hard) = (false, false);
+        if !text.is_empty() {
+            while let Some(c) = src.next_if(|c| c.is_whitespace()) {
+                space = true;
+                hard |= c == '\n';
+            }
+        }
+        out.push(match (fresh || hard || text.is_empty(), space) {
+            (true, _) => Join::Break,
+            (_, true) => Join::Space,
+            _ => Join::Word,
+        });
+        for _ in text.chars().filter(|c| !c.is_whitespace()) {
+            while src.next_if(|c| c.is_whitespace()).is_some() {}
+            src.next();
+        }
+        fresh = text.is_empty();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rows_know_how_they_join() {
+        use Join::*;
+        let of = |text: &str, w: usize| joins(text, &wrap(text, w));
+        assert_eq!(of("short", 20), [Break]);
+        assert_eq!(of("one two three four", 9), [Break, Space, Space]);
+        // An address longer than a row is cut inside.
+        assert_eq!(wrap("see https://a.example/abc now", 12), ["see", "https://a.ex", "ample/abc", "now"]);
+        assert_eq!(of("see https://a.example/abc now", 12), [Break, Space, Word, Space]);
+        // The spaces a list's rows hang by aren't in the text.
+        assert_eq!(of("- one two three", 9), [Break, Space]);
+        // Breaks that were there stay, blank rows too.
+        let rows = ["one", "two", "", "three"].map(String::from);
+        assert_eq!(joins("one two\n\nthree", &rows), [Break, Space, Break, Break]);
+        assert_eq!(joins("one two\nthree", &["one two", "three"].map(String::from)), [Break, Break]);
+    }
 
     #[test]
     fn wrap_keeps_short_lines_exact() {

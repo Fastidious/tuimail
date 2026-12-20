@@ -32,14 +32,17 @@ pub fn status(buf: &mut Buffer, r: Rect, app: &App, theme: &Theme, g: &Glyphs) {
         View::Flat => "Flat view",
         View::Threaded => "Threaded view",
     };
-    x = paint::put(buf, r, x + 3, r.y, view, fg(p.faint));
+    // A cursor in the message has things to say, and takes the room.
+    let cursor = app.read.sel.filter(|s| !s.by_mouse);
+    if cursor.is_none() {
+        x = paint::put(buf, r, x + 3, r.y, view, fg(p.faint));
+    }
     // A selection of several, while there is one.
     if !app.marked.is_empty() {
         let n = app.marked.len();
         x = paint::put(buf, r, x + 3, r.y, &format!("{} {n} selected", g.marked), bold(p.accent));
         x = paint::put(buf, r, x, r.y, " · Esc clears", fg(p.faint));
     }
-
     let help = app.keymap.hint(Action::Help);
     let palette = app.palette_key();
     let hint = if r.width < 90 || palette.is_empty() {
@@ -48,6 +51,16 @@ pub fn status(buf: &mut Buffer, r: Rect, app: &App, theme: &Theme, g: &Glyphs) {
         format!("{palette} commands · {help} keys")
     };
     let hint_x = paint::put_right(buf, r, r.right().saturating_sub(2), r.y, &hint, fg(p.dim));
+    if let Some(s) = cursor {
+        let (what, then) = match (s.range().is_some(), s.started()) {
+            (true, _) => ("Selecting", " · Enter copies · Esc stops"),
+            (_, true) => ("Selecting", " · move to the end of it"),
+            _ => ("Cursor", " · Enter to select · Esc stops"),
+        };
+        x = paint::put(buf, r, x + 3, r.y, what, bold(p.accent));
+        x = paint::put_fit(buf, r, x, r.y, then, hint_x.saturating_sub(x + 2), fg(p.faint));
+    }
+
     let info = theme.name.to_string();
     let info_x = if hint_x > x + fmt::width(&info) as u16 + 4 {
         paint::put_right(buf, r, hint_x.saturating_sub(3), r.y, &info, fg(p.faint))
@@ -140,11 +153,13 @@ fn help_rows(km: &Keymap) -> Vec<HelpRow> {
         ("← →", "From: switch account"),
         ("Ctrl+K", "cut · or to line end"),
         ("Ctrl+U", "paste what was cut"),
-        ("Shift+← →", "select too"),
         ("Ctrl+Z", "undo typing"),
         ("Esc", "close, keep draft"),
     ]));
     section(&mut rows, "Writing", writing);
+    let mut text = actions(Scope::Text);
+    text.extend(fixed(&[("Shift+← →", "select too"), ("Enter", "copy · while reading")]));
+    section(&mut rows, "Text", text);
     section(&mut rows, "App", actions(Scope::Global));
     section(
         &mut rows,
@@ -153,7 +168,8 @@ fn help_rows(km: &Keymap) -> Vec<HelpRow> {
             ("click", "select · twice opens"),
             ("Ctrl+click", "pick several"),
             ("wheel", "scroll under pointer"),
-            ("drag", "resize panes · select"),
+            ("drag", "resize · select text"),
+            ("2, 3 clicks", "a word, a paragraph"),
         ]),
     );
     let rest: Vec<HelpRow> = Action::ALL
