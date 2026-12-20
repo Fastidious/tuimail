@@ -97,7 +97,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
                 if selected {
                     paint_sel(buf, r, p, g, focused, row_bg(y));
                 }
-                let unread = st.unread_in(f);
+                let (muted, unread) = (st.is_muted(f), st.unread_told(f));
                 let mut x = x0;
                 let icon = g.folder(f.role);
                 if !icon.is_empty() {
@@ -109,7 +109,9 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
                     _ => Some(unread).filter(|n| *n > 0),
                 };
                 let mut end = right;
-                if let Some(n) = count {
+                if muted {
+                    end = paint::put_right(buf, area, right, y, g.mute, fg(p.faint)).saturating_sub(1);
+                } else if let Some(n) = count {
                     let style = if matches!(f.role, Role::Drafts | Role::Waiting) {
                         italic(p.faint)
                     } else if mono {
@@ -192,8 +194,10 @@ pub fn rail(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) ->
             Some(a) => (g.dot, account_color(p, st.accounts[a].hue)),
         };
         paint::put(buf, area, x + 1, y, icon, fg(colour));
-        let unread = st.unread_in(f);
-        if unread > 0 && f.role != Role::Flagged {
+        let unread = st.unread_told(f);
+        if st.is_muted(f) {
+            paint::put(buf, area, x + 3, y, g.mute, fg(p.faint));
+        } else if unread > 0 && f.role != Role::Flagged {
             let n = if unread > 9 { "+".to_string() } else { unread.to_string() };
             paint::put(buf, area, x + 3, y, &n, bold(if is_mono(p) { p.fg } else { p.accent }));
         }

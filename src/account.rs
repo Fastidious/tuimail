@@ -106,6 +106,9 @@ pub struct AccountConfig {
     /// Other addresses its mail comes to, to send from as well: "a@b.c",
     /// or "Name <a@b.c>" to go by another name.
     pub aliases: Vec<String>,
+    /// Folders and labels whose unread mail isn't counted, as the server
+    /// names them.
+    pub muted: Vec<String>,
     pub provider: Option<String>,
     /// "host" or "host:port" for provider = "imap". Port 993 is TLS from the
     /// start; 143 upgrades with STARTTLS. Plain text is never used.
@@ -159,6 +162,7 @@ pub struct Account {
     pub address: String,
     pub from_name: String,
     pub aliases: Vec<Addr>,
+    pub muted: Vec<String>,
     pub provider: Provider,
     pub host: String,
     pub port: u16,
@@ -204,6 +208,7 @@ impl Account {
             username: c.username.clone().unwrap_or_else(|| address.clone()),
             from_name: c.from_name.clone().unwrap_or_default().trim().to_string(),
             aliases: parse_aliases(c.aliases.iter().map(String::as_str), &address)?,
+            muted: c.muted.clone(),
             address,
             provider,
             host,

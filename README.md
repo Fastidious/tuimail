@@ -263,9 +263,16 @@ folder moves its mail to the Trash first, and the folder goes only once the
 server says it's empty; a Gmail label's mail stays in All Mail. Folders with
 others inside them, and the ones every account has, can't be deleted.
 
+**Ctrl+K › Mute or unmute this folder** quiets the one that's open, whichever
+it is: no unread count and no brighter name for new mail, with a mute sign
+where the count was. Its mail isn't counted in All Inboxes, Unread or Flagged
+either, and a muted Inbox doesn't announce what comes in. Mail in an Inbox
+counts there whatever its labels, so a muted label quiets what skips the
+Inbox. It's tuimail's own setting: nothing changes on the server.
+
 **Empty Trash…** and **Empty Spam…** delete for good. They ask first, with the
 server's count of the messages, and delete those and no others: what comes in
-meanwhile stays. All of these need the account to be connected.
+meanwhile stays. All of these but muting need the account to be connected.
 
 ### Many at once
 
@@ -321,7 +328,7 @@ palette, an icon set (**F3**), a colour depth (**F4**), threads (**Ctrl+T**),
 the full header (**Ctrl+B**), the folders shown or hidden (**Ctrl+O**),
 the message or the compose window maximised (**F6**),
 text or HTML for the mail you read (**Ctrl+V**) and write (**Ctrl+K**),
-spelling checked or not, and the panes' sizes, dragged with the mouse, are written into the config file
+spelling checked or not, muted folders, and the panes' sizes, dragged with the mouse, are written into the config file
 as soon as you choose them. Only those lines change; the rest of the
 file, comments and accounts included, stays as it was. A flag given for one
 run (`--theme mono`) isn't written, nor is the colour depth found out from
@@ -338,7 +345,7 @@ version of all of this.
 New mail in the Inbox says so on your desktop, through the terminal (OSC 9,
 or 777 and 99 where the terminal wants those), when you aren't looking at
 tuimail: never for mail you sent, mail you've read, or mail older than two
-days arriving late. `notifications = "private"` says only that mail came,
+days arriving late, and never for a [muted](#folders-and-labels) Inbox. `notifications = "private"` says only that mail came,
 and `"off"` says nothing. An encrypted message never shows its subject.
 Inside tmux, let it through with `set -g allow-passthrough on`.
 

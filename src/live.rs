@@ -232,6 +232,7 @@ impl Live {
             remote: true,
             from_name: a.from_name.clone(),
             aliases: data::aliases(&a.aliases, signatures),
+            muted: a.muted.clone(),
         });
         let rows = self.cache.folders(&a.address).unwrap_or_default();
         self.folders.push(folders_of(i, &rows));
@@ -696,6 +697,7 @@ impl App {
                     self.on_renamed(account, &from, &to);
                     rebuild = true;
                 }
+                Event::Deleted { account, path } => self.on_deleted(account, &path),
                 Event::Counted { account, path, result } => self.on_counted(account, &path, result),
                 Event::FolderDone { account, result } => self.on_folder_done(account, result),
                 Event::Found { account, id, keys, done, error } => self.on_found(account, id, keys, done, error),
@@ -732,6 +734,8 @@ impl App {
                         rebuild = true;
                     }
                 }
+                // Only mail in the Inbox comes this way.
+                Event::NewMail { account, .. } if self.store.inbox_muted(account) => {}
                 Event::NewMail { account, count, latest } => {
                     let name = &self.store.accounts[account].name;
                     let more = if count > 1 { format!(" and {} more", count - 1) } else { String::new() };
@@ -1708,6 +1712,64 @@ pub(crate) mod tests {
         tx.send(Event::Rows { account: 0, rows: vec![unread(8, "x")] }).unwrap();
         app.pump();
         assert!(app.take_notices().is_empty());
+    }
+
+    #[test]
+    fn muted_folders_keep_quiet_and_keep_up() {
+        use crate::keys::Action;
+        use crate::notify::Osc;
+        let (mut app, tx) = live_app();
+        app.osc = Some(Osc::Nine);
+        app.focused = Some(false);
+        let folder = |path: &str, role: &str| FolderRow {
+            path: path.into(),
+            name: path.into(),
+            role: role.into(),
+            ..Default::default()
+        };
+        let list = |other: &str| Event::Folders {
+            account: 0,
+            folders: vec![folder("INBOX", "inbox"), folder(other, "folder")],
+        };
+        tx.send(list("Kiln")).unwrap();
+        tx.send(Event::State { account: 0, state: State::Idle }).unwrap();
+        app.pump();
+        let mute = |app: &mut App, path: &str| {
+            app.select_folder(0);
+            app.select_folder(app.store.folders.iter().position(|f| f.path == path).unwrap());
+            app.run(Action::ToggleMute);
+            app.toast = None;
+        };
+        let comes = |app: &mut App, id: i64| {
+            let mut r = row(id, id as u32, "inbox", "INBOX", "Saturday?");
+            r.flags.clear();
+            tx.send(Event::Rows { account: 0, rows: vec![r] }).unwrap();
+            tx.send(Event::NewMail { account: 0, count: 1, latest: "Ann — Saturday?".into() }).unwrap();
+            app.pump();
+            (app.take_notices().len(), app.toast.take().is_some())
+        };
+        mute(&mut app, "INBOX");
+        assert_eq!(comes(&mut app, 1), (0, false));
+        mute(&mut app, "INBOX");
+        assert_eq!(comes(&mut app, 2), (1, true));
+
+        // Both copies of the account agree, so opening it again does too.
+        let muted = |app: &App| {
+            let kept = app.live.as_ref().unwrap().accounts[0].muted.clone();
+            assert_eq!(app.store.accounts[0].muted, kept);
+            kept
+        };
+        mute(&mut app, "Kiln");
+        assert_eq!(muted(&app), ["Kiln"]);
+        app.unsaved.clear();
+        tx.send(Event::Renamed { account: 0, from: "Kiln".into(), to: "Kilns".into() }).unwrap();
+        tx.send(list("Kilns")).unwrap();
+        app.pump();
+        assert_eq!(muted(&app), ["Kilns"]);
+        assert!(app.unsaved.contains("muted"), "written down under its new name");
+        tx.send(Event::Deleted { account: 0, path: "Kilns".into() }).unwrap();
+        app.pump();
+        assert!(muted(&app).is_empty());
     }
 
     #[test]

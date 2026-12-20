@@ -178,6 +178,34 @@ fn remember_in(path: &std::path::Path, settings: &[(&str, Setting)]) -> Result<(
     })
 }
 
+/// Write each account's muted folders into its table.
+pub fn remember_muted(accounts: &[(&str, &[String])]) -> Result<(), String> {
+    remember_muted_in(&path().ok_or("no home directory")?, accounts)
+}
+
+fn remember_muted_in(path: &std::path::Path, accounts: &[(&str, &[String])]) -> Result<(), String> {
+    edit_config(path, |doc| {
+        for (address, muted) in accounts {
+            let Some(t) = account_table(doc, address) else {
+                if muted.is_empty() {
+                    continue;
+                }
+                return Err(format!("{address} isn't in the config"));
+            };
+            let was = t.get("muted").and_then(|i| i.as_array());
+            if was.is_some_and(|a| a.iter().map(|v| v.as_str()).eq(muted.iter().map(|m| Some(m.as_str())))) {
+                continue;
+            }
+            if muted.is_empty() {
+                t.remove("muted");
+            } else {
+                t["muted"] = toml_edit::value(muted.iter().map(String::as_str).collect::<toml_edit::Array>());
+            }
+        }
+        Ok(())
+    })
+}
+
 /// The [[account]] table for an address.
 fn account_table<'a>(doc: &'a mut toml_edit::DocumentMut, address: &str) -> Option<&'a mut toml_edit::Table> {
     doc.get_mut("account")?
@@ -324,6 +352,29 @@ mod tests {
         let c: Config = toml::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(c.account.is_empty());
         assert_eq!(c.theme.as_deref(), Some("paper"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn muted_folders_go_into_their_accounts_table() {
+        let dir = std::env::temp_dir().join(format!("tuimail-cfg-muted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let before = "# mine\n[[account]]\naddress = \"a@example.com\"  # home\n\n[[account]]\naddress = \"B@example.com\"\n\n[signatures]\n";
+        std::fs::write(&path, before).unwrap();
+        let muted = ["INBOX".to_string(), "Work/Entw&APw-rfe".to_string()];
+        remember_muted_in(&path, &[("a@example.com", &[]), ("b@example.com", &muted)]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# mine") && text.contains("# home"), "comments kept: {text}");
+        let c: Config = toml::from_str(&text).unwrap();
+        assert!(c.account[0].muted.is_empty());
+        assert_eq!(c.account[1].muted, muted);
+        // None left: the file is as it was.
+        remember_muted_in(&path, &[("b@example.com", &[])]).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // An account that's gone from the file matters only if there's something to write.
+        assert!(remember_muted_in(&path, &[("c@example.com", &[])]).is_ok());
+        assert!(remember_muted_in(&path, &[("c@example.com", &muted)]).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

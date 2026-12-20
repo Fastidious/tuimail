@@ -778,6 +778,77 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_muted_folder_has_a_sign_for_its_count() {
+        use crate::app::Cmd;
+        use crate::data::Role;
+        for icons in [IconSet::Nerd, IconSet::Unicode, IconSet::Ascii] {
+            let mut a = app(0, icons, Depth::True, false);
+            let sign = glyphs(icons, true).mute;
+            assert_eq!(fmt::width(sign), 1, "{icons:?}");
+            let inbox = a.store.folder_of(0, Role::Inbox).unwrap();
+            let sent = a.store.folder_of(0, Role::Sent).unwrap();
+            // A folder's row and the style of its name, seen from another.
+            let row = |a: &mut App, w: u16, folder: usize| {
+                a.select_folder(0);
+                let mut t = Terminal::new(TestBackend::new(w, 45)).expect("in-memory terminal");
+                t.draw(|f| draw(f, a)).expect("in-memory draw");
+                let buf = t.backend().buffer();
+                let r = a.hits.sidebar.iter().find(|(_, i)| *i == folder).expect("it's in the folders").0;
+                let text: String = (r.x..r.right()).map(|x| buf[(x, r.y)].symbol()).collect();
+                let name = (r.x..r.right()).find(|&x| buf[(x, r.y)].symbol().starts_with(['I', 'S']));
+                (text, name.map(|x| (buf[(x, r.y)].fg, buf[(x, r.y)].modifier)))
+            };
+            let told = |a: &App, i: usize| a.store.unread_told(&a.store.folders[i]);
+            let counts = |s: &str| s.contains(|c: char| c.is_ascii_digit() || c == '+');
+            let (n, all) = (told(&a, inbox), told(&a, 0));
+            assert!(n > 0 && all > n);
+            let before = [row(&mut a, 120, inbox), row(&mut a, 90, inbox)];
+            assert!(before.iter().all(|(s, _)| counts(s) && !s.contains(sign)), "{before:?}");
+            let plain = row(&mut a, 120, sent).1;
+            assert_ne!(before[0].1, plain, "unread mail stands out");
+
+            a.select_folder(inbox);
+            assert_eq!(a.in_effect(Action::ToggleMute), Some("not muted"));
+            a.execute(Cmd::Run(Action::ToggleMute));
+            assert_eq!(a.in_effect(Action::ToggleMute), Some("muted"));
+            assert!(a.unsaved.contains("muted"));
+            let muted = [row(&mut a, 120, inbox), row(&mut a, 90, inbox)];
+            assert!(a.rail && muted.iter().all(|(s, _)| !counts(s) && s.contains(sign)), "{muted:?}");
+            assert_eq!(muted[0].1, plain);
+            assert_eq!((told(&a, inbox), told(&a, 0)), (0, all - n), "nor in All Inboxes");
+            assert_eq!(a.store.unread_in(&a.store.folders[inbox]), n, "it's still unread");
+
+            a.select_folder(inbox);
+            a.execute(Cmd::Run(Action::ToggleMute));
+            assert_eq!([row(&mut a, 120, inbox), row(&mut a, 90, inbox)], before);
+            // The unified views aren't anybody's folder.
+            a.select_folder(0);
+            assert!(!a.offered(Action::ToggleMute) && a.in_effect(Action::ToggleMute).is_none());
+        }
+    }
+
+    #[test]
+    fn a_muted_label_quiets_what_skips_the_inbox() {
+        use crate::data::Role;
+        let mut a = app(0, IconSet::Unicode, Depth::True, false);
+        let find = |a: &App, role: Role| a.store.folders.iter().position(|f| f.role == role).unwrap();
+        let (label, unread) = (find(&a, Role::Label), find(&a, Role::Unread));
+        let f = a.store.folders[label].clone();
+        a.store.messages.iter_mut().for_each(|m| m.unread = false);
+        let m = a.store.messages.iter_mut().find(|m| Some(m.account) == f.account).unwrap();
+        (m.unread, m.deleted, m.labels) = (true, false, vec![f.path.clone()]);
+        let id = m.id;
+        a.select_folder(label);
+        a.run(Action::ToggleMute);
+        for (folder, told) in [(Role::Inbox, 1), (Role::Archive, 0)] {
+            a.store.messages[id].folder = folder;
+            assert_eq!(a.store.unread_in(&a.store.folders[unread]), 1);
+            assert_eq!(a.store.unread_told(&a.store.folders[unread]), told, "{folder:?}");
+            assert_eq!(a.store.unread_told(&f), 0);
+        }
+    }
+
+    #[test]
     fn narrow_terminals_get_a_rail() {
         let mut a = app(0, IconSet::Unicode, Depth::True, false);
         let screen = render_text(&mut a, 90, 30);

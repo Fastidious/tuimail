@@ -189,7 +189,14 @@ const SECTIONS: &[(&str, &[Action])] = &[
     ("View", &[Action::ToggleThreads, Action::ToggleSidebar, Action::NextTheme, Action::NextIcons, Action::NextDepth]),
     (
         "Manage folders",
-        &[Action::NewFolder, Action::RenameFolder, Action::DeleteFolder, Action::EmptyTrash, Action::EmptySpam],
+        &[
+            Action::NewFolder,
+            Action::RenameFolder,
+            Action::DeleteFolder,
+            Action::ToggleMute,
+            Action::EmptyTrash,
+            Action::EmptySpam,
+        ],
     ),
     ("Accounts", &[Action::Sync, Action::AddAccount, Action::AccountSettings, Action::SignIn, Action::RemoveAccount]),
     ("PGP", &[Action::PgpKeys, Action::MakeKey, Action::ImportKey, Action::ExportKey, Action::BackupKey]),
@@ -570,7 +577,7 @@ impl App {
     /// Note a choice to write back into the config file. The next tick
     /// does, which comes before the next frame: a choice you can see is one
     /// that's kept, even if the terminal's window closes right after.
-    fn chose(&mut self, key: &'static str) {
+    pub(crate) fn chose(&mut self, key: &'static str) {
         self.unsaved.insert(key);
         self.save_due = true;
     }
@@ -585,7 +592,12 @@ impl App {
         if keys.is_empty() || !self.remember || STAY_INSIDE.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(());
         }
-        let kept = crate::config::remember(&self.choices(&keys));
+        let mut kept = crate::config::remember(&self.choices(&keys));
+        // Muted folders are in their accounts' tables; the demo's aren't kept.
+        if kept.is_ok() && keys.contains("muted") && self.live.is_some() {
+            let muted: Vec<_> = self.store.accounts.iter().map(|a| (a.address.as_str(), a.muted.as_slice())).collect();
+            kept = crate::config::remember_muted(&muted);
+        }
         if kept.is_err() {
             // Tried again with the next choice, and on quitting.
             self.unsaved.extend(keys);
@@ -1197,6 +1209,7 @@ impl App {
             Action::StopWaiting => self.stop_waiting(),
             Action::SearchServer => self.ask_server(),
             Action::NewFolder => self.ask_new_folder(),
+            Action::ToggleMute => self.toggle_mute(),
             Action::RenameFolder => self.ask_rename_folder(),
             Action::DeleteFolder => self.ask_delete_folder(),
             Action::EmptyTrash => self.ask_empty(Role::Trash),
@@ -1366,6 +1379,7 @@ impl App {
             Action::StopWaiting => self.can_stop_waiting(),
             Action::SearchServer => self.can_ask_server(),
             Action::RenameFolder | Action::DeleteFolder => self.can_change_folder(),
+            Action::ToggleMute => self.muted_here().is_some(),
             Action::EmptyTrash => self.can_empty(Role::Trash),
             Action::EmptySpam => self.can_empty(Role::Spam),
             // The demo's made-up accounts can't be taken out.
@@ -1415,6 +1429,8 @@ impl App {
                 true => "maximised",
                 false => "usual size",
             },
+            Action::ToggleMute if self.muted_here()? => "muted",
+            Action::ToggleMute => "not muted",
             Action::FullHeader if self.full_header => "full",
             Action::FullHeader => "short",
             Action::ToggleThreads if self.view == View::Threaded => "threaded",
@@ -1841,8 +1857,11 @@ impl App {
                 None => f.name.to_string(),
             };
             if let Some((s, hits)) = fuzzy::score(q, &label) {
-                let unread = st.unread_in(f);
-                let detail = if unread > 0 { format!("{unread} unread") } else { String::new() };
+                let detail = match st.unread_told(f) {
+                    _ if st.is_muted(f) => "muted".into(),
+                    0 => String::new(),
+                    n => format!("{n} unread"),
+                };
                 folders.push((s, Item { cmd: Cmd::Folder(i), group: "Folders", label, detail, hits }));
             }
         }

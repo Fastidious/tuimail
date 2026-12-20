@@ -35,6 +35,7 @@ pub enum Action {
     NewFolder,
     RenameFolder,
     DeleteFolder,
+    ToggleMute,
     EmptyTrash,
     EmptySpam,
     PlainText,
@@ -88,7 +89,7 @@ pub enum Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 63] = [
+    pub const ALL: [Action; 64] = [
         Action::Quit,
         Action::Help,
         Action::About,
@@ -117,6 +118,7 @@ impl Action {
         Action::NewFolder,
         Action::RenameFolder,
         Action::DeleteFolder,
+        Action::ToggleMute,
         Action::EmptyTrash,
         Action::EmptySpam,
         Action::PlainText,
@@ -185,6 +187,7 @@ impl Action {
             Action::NewFolder => "new_folder",
             Action::RenameFolder => "rename_folder",
             Action::DeleteFolder => "delete_folder",
+            Action::ToggleMute => "toggle_mute",
             Action::EmptyTrash => "empty_trash",
             Action::EmptySpam => "empty_spam",
             Action::PlainText => "plain_text",
@@ -254,6 +257,7 @@ impl Action {
             Action::NewFolder => "New folder…",
             Action::RenameFolder => "Rename this folder…",
             Action::DeleteFolder => "Delete this folder…",
+            Action::ToggleMute => "Mute or unmute this folder",
             Action::EmptyTrash => "Empty Trash…",
             Action::EmptySpam => "Empty Spam…",
             Action::PlainText => "Plain text only, or with HTML",

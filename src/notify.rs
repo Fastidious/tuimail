@@ -4,7 +4,7 @@
 //! (`set -g allow-passthrough on`).
 //!
 //! Only mail that just came: unread, in an Inbox, from someone else, and
-//! not during an account's first sync. An encrypted message's subject is
+//! not during an account's first sync. A muted Inbox says nothing. An encrypted message's subject is
 //! never shown, and `notifications = "private"` leaves out who and what.
 
 use std::time::{Duration, Instant};
@@ -133,6 +133,7 @@ impl App {
             .iter()
             .map(|&i| &self.store.messages[i])
             .filter(|m| m.folder == Role::Inbox && m.unread && !m.mine && !m.deleted && m.date > recent)
+            .filter(|m| !self.store.inbox_muted(m.account))
             .map(|m| {
                 let who = if m.from.name.is_empty() { m.from.addr.clone() } else { m.from.name.clone() };
                 // Encrypted: what the subject really is stays inside.

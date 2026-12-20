@@ -186,6 +186,11 @@ pub enum Event {
         from: String,
         to: String,
     },
+    /// A folder was deleted here, rather than by another app.
+    Deleted {
+        account: usize,
+        path: String,
+    },
     /// What's in a folder, for `Job::Count`.
     Counted {
         account: usize,
@@ -1447,6 +1452,7 @@ impl Worker {
                 e => e,
             });
         }
+        self.emit(Event::Deleted { account: self.index, path: path.to_string() });
         self.subscribe(s, path, false).await?;
         self.plan(s).await?;
         self.relabel(s, path).await?;

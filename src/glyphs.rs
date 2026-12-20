@@ -65,6 +65,8 @@ pub struct Glyphs {
     pub vrule: &'static str,
     pub dot: &'static str,
     pub warn: &'static str,
+    /// A muted folder, where its count would be.
+    pub mute: &'static str,
     /// A picture in a message, where it isn't drawn.
     pub picture: &'static str,
     /// Encrypted, and signed.
@@ -97,6 +99,7 @@ pub fn glyphs(set: IconSet, round: bool) -> Glyphs {
             vrule: "|",
             dot: "*",
             warn: "!",
+            mute: "z",
             picture: "#",
             lock: "=",
             seal: "~",
@@ -124,6 +127,7 @@ pub fn glyphs(set: IconSet, round: bool) -> Glyphs {
             vrule: "│",
             dot: "●",
             warn: if set == IconSet::Nerd { "\u{f071}" } else { "▲" },
+            mute: if set == IconSet::Nerd { "\u{f1f6}" } else { "⊘" },
             picture: if set == IconSet::Nerd { "\u{f03e}" } else { "▣" },
             lock: if set == IconSet::Nerd { "\u{f023}" } else { "◈" },
             seal: if set == IconSet::Nerd { "\u{f0a3}" } else { "✓" },

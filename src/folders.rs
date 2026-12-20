@@ -61,10 +61,40 @@ fn messages(n: usize) -> String {
 }
 
 impl App {
+    /// The folder in view, if it's an account's: one that can be muted.
+    fn folder_here(&self) -> Option<&Folder> {
+        let f = self.store.folders.get(self.folder)?;
+        (self.search.is_none() && f.account.is_some()).then_some(f)
+    }
+
     /// The folder of yours in view: one that can be renamed or deleted.
     fn own_folder(&self) -> Option<&Folder> {
-        let f = self.store.folders.get(self.folder)?;
-        (self.search.is_none() && f.account.is_some() && matches!(f.role, Role::Folder | Role::Label)).then_some(f)
+        self.folder_here().filter(|f| matches!(f.role, Role::Folder | Role::Label))
+    }
+
+    /// Whether the folder in view is muted; None if it can't be.
+    pub fn muted_here(&self) -> Option<bool> {
+        self.folder_here().map(|f| self.store.is_muted(f))
+    }
+
+    pub fn toggle_mute(&mut self) {
+        let Some(f) = self.folder_here().cloned() else { return self.toast("Open the folder to mute first") };
+        let account = f.account.unwrap_or(0);
+        let mute = !self.store.is_muted(&f);
+        let muted = &mut self.store.accounts[account].muted;
+        muted.retain(|p| !f.is_at(p));
+        if mute {
+            muted.push(f.path);
+        }
+        self.mutes_changed(account);
+        self.toast(format!("{} is {}", f.name, if mute { "muted" } else { "no longer muted" }));
+    }
+
+    fn mutes_changed(&mut self, account: usize) {
+        if let Some(a) = self.live.as_mut().and_then(|l| l.accounts.get_mut(account)) {
+            a.muted = self.store.accounts[account].muted.clone();
+        }
+        self.chose("muted");
     }
 
     pub fn can_change_folder(&self) -> bool {
@@ -275,6 +305,19 @@ impl App {
         }
         for m in self.store.messages.iter_mut().filter(|m| m.account == account && m.mailbox == from) {
             m.mailbox = to.to_string();
+        }
+        if let Some(p) = self.store.accounts[account].muted.iter_mut().find(|p| *p == from) {
+            *p = to.to_string();
+            self.mutes_changed(account);
+        }
+    }
+
+    /// Another made later by the same name starts unmuted.
+    pub fn on_deleted(&mut self, account: usize, path: &str) {
+        let muted = &mut self.store.accounts[account].muted;
+        if muted.iter().any(|p| p == path) {
+            muted.retain(|p| p != path);
+            self.mutes_changed(account);
         }
     }
 

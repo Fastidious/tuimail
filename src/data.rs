@@ -45,6 +45,8 @@ pub struct Account {
     pub from_name: String,
     /// Other addresses its mail comes to, which you can send from too.
     pub aliases: Vec<Alias>,
+    /// The paths of its muted folders and labels.
+    pub muted: Vec<String>,
 }
 
 /// Another address of an account's.
@@ -96,6 +98,13 @@ pub struct Folder {
     /// The mailbox name on the server (or the Gmail label); the display
     /// name for demo folders.
     pub path: String,
+}
+
+impl Folder {
+    /// Whether this is the one at a path. An Inbox goes by any capitals.
+    pub fn is_at(&self, path: &str) -> bool {
+        self.path == path || (self.role == Role::Inbox && self.path.eq_ignore_ascii_case(path))
+    }
 }
 
 /// How much of a message's body we have.
@@ -467,6 +476,33 @@ impl Store {
         self.messages.iter().filter(|m| m.unread && self.in_folder(f, m)).count()
     }
 
+    pub fn is_muted(&self, f: &Folder) -> bool {
+        f.account.is_some_and(|a| self.accounts[a].muted.iter().any(|p| f.is_at(p)))
+    }
+
+    /// Whether a message is in one of these muted folders. In the Inbox
+    /// it's the Inbox that says, whatever its labels.
+    fn hushed(&self, muted: &[&Folder], m: &Message) -> bool {
+        muted.iter().any(|f| (f.role == Role::Inbox) == (m.folder == Role::Inbox) && self.in_folder(f, m))
+    }
+
+    /// The unread mail a folder makes known: none if it's muted, and a
+    /// unified view leaves out what's in a muted one.
+    pub fn unread_told(&self, f: &Folder) -> usize {
+        if self.is_muted(f) {
+            return 0;
+        }
+        let muted: Vec<&Folder> = match f.role.is_unified() {
+            true => self.folders.iter().filter(|f| self.is_muted(f)).collect(),
+            false => Vec::new(),
+        };
+        self.messages.iter().filter(|m| m.unread && self.in_folder(f, m) && !self.hushed(&muted, m)).count()
+    }
+
+    pub fn inbox_muted(&self, account: usize) -> bool {
+        self.folder_of(account, Role::Inbox).is_some_and(|i| self.is_muted(&self.folders[i]))
+    }
+
     pub fn total_in(&self, f: &Folder) -> usize {
         self.messages.iter().filter(|m| self.in_folder(f, m)).count()
     }
@@ -607,6 +643,7 @@ impl Store {
             remote: false,
             from_name: DEMO_NAME.into(),
             aliases: Vec::new(),
+            muted: Vec::new(),
         };
         let accounts = vec![
             account("iCloud", "you@icloud.example", 205.0, ""),
