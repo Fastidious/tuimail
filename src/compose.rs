@@ -143,6 +143,20 @@ pub struct Compose {
     /// Words to leave unmarked in this message.
     pub ignored: HashSet<String>,
     pub fix: Option<Fix>,
+    /// What was in it when it opened, if closing it like that should leave
+    /// nothing behind. None for what has to be kept in any case: a draft,
+    /// or a message taken back on its way out.
+    start: Option<Content>,
+}
+
+/// What a message says and to whom, its signature aside: that comes and goes
+/// with the address in From.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Content {
+    people: [String; 3],
+    subject: String,
+    body: String,
+    files: Vec<String>,
 }
 
 /// Whether a message came with HTML: a reply to plain text answers in
@@ -210,6 +224,7 @@ impl Compose {
             typing: false,
             ignored: HashSet::new(),
             fix: None,
+            start: None,
         }
     }
 
@@ -560,6 +575,34 @@ impl Compose {
         let cc = Compose::parse_field(&self.cc.text(), &mut bad);
         let bcc = Compose::parse_field(&self.bcc.text(), &mut bad);
         (to, cc, bcc, bad)
+    }
+
+    fn content(&self) -> Content {
+        let (body, sig) = (self.body.text(), sig_block(&self.signature));
+        let body = if sig.is_empty() { body } else { body.replacen(&sig, "", 1) };
+        Content {
+            people: [&self.to, &self.cc, &self.bcc].map(|f| f.text().trim().to_string()),
+            subject: self.subject.text().trim().to_string(),
+            body: body.trim().to_string(),
+            files: self.attachments.iter().map(|a| a.name.clone()).collect(),
+        }
+    }
+
+    /// It's as it should be for you to start writing: what's in it now isn't
+    /// worth a draft.
+    pub fn begin(mut self) -> Self {
+        self.start = Some(self.content());
+        self
+    }
+
+    /// Keep it from now on, whether or not you write anything.
+    pub fn keep(&mut self) {
+        self.start = None;
+    }
+
+    /// Whether you've written nothing since it opened, or took it all back.
+    pub fn untouched(&self) -> bool {
+        self.start.as_ref().is_some_and(|s| *s == self.content())
     }
 
     /// Nothing typed that would be worth keeping as a draft.

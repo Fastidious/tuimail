@@ -984,6 +984,7 @@ impl App {
             && c.dirty
             && c.last_edit.elapsed() > AUTOSAVE_AFTER
             && !c.is_blank()
+            && !c.untouched()
         {
             self.save_draft();
         }
@@ -1000,10 +1001,7 @@ impl App {
     pub fn run(&mut self, a: Action) {
         match a {
             Action::Quit => {
-                if self.compose.as_ref().is_some_and(|c| !c.is_blank()) {
-                    self.save_draft();
-                    self.store_draft_remotely();
-                }
+                self.keep_what_was_written();
                 self.quit = true;
             }
             Action::Help => self.overlay = Some(Overlay::Help(0)),
@@ -1049,7 +1047,7 @@ impl App {
                 let acct = self.current_account();
                 let mut c = Compose::new(acct, &self.signature_for(acct));
                 c.html = self.settings.send_html;
-                self.open_compose(c);
+                self.open_compose(c.begin());
             }
             Action::Reply | Action::ReplyAll | Action::Forward => {
                 let Some(id) = self.sel else {
@@ -1077,7 +1075,7 @@ impl App {
                         self.pgp_reply_defaults(&mut c, id);
                     }
                 }
-                self.open_compose(c);
+                self.open_compose(c.begin());
             }
             Action::Delete if self.sel.is_some_and(|id| self.is_queued(id)) => {
                 if let Some(id) = self.sel {
@@ -1144,6 +1142,10 @@ impl App {
                     self.toast("Nothing to save yet");
                 } else {
                     self.save_draft();
+                    // Asked for, so it stays.
+                    if let Some(c) = self.compose.as_deref_mut() {
+                        c.keep();
+                    }
                     self.toast("Draft saved");
                 }
             }
@@ -1297,7 +1299,7 @@ impl App {
             }
             Some(Undo::Waiting { label, keys }) => self.wait_again(&label, &keys),
             Some(Undo::Queued { id, compose }) => self.unsend(&id, compose),
-            Some(Undo::Sent { id, original, compose }) => {
+            Some(Undo::Sent { id, original, mut compose }) => {
                 self.store.messages[id].deleted = true;
                 if let Some((o, was)) = original {
                     self.store.messages[o].replied = was;
@@ -1306,6 +1308,7 @@ impl App {
                     self.store.messages[d].deleted = false;
                 }
                 self.contacts = self.store.contacts();
+                compose.keep();
                 self.compose = Some(compose);
                 self.rebuild();
                 self.toast("Unsent — back to editing");
@@ -1589,13 +1592,28 @@ impl App {
         self.remember_signing(mid, sign);
     }
 
+    /// Make a draft of the message being written, as it's about to close.
+    /// Returns whether there was anything to keep: a reply with nothing
+    /// written in it leaves no draft, nor one saved before it was erased.
+    fn keep_what_was_written(&mut self) -> bool {
+        let Some(c) = self.compose.as_ref() else { return false };
+        if c.untouched() {
+            if let Some(d) = c.draft_id {
+                self.store.messages[d].deleted = true;
+            }
+            return false;
+        }
+        if c.is_blank() {
+            return false;
+        }
+        self.save_draft();
+        self.store_draft_remotely();
+        true
+    }
+
     fn close_compose(&mut self) {
-        let Some(c) = self.compose.as_ref() else { return };
-        let blank = c.is_blank();
-        let acct = c.account;
-        if !blank {
-            self.save_draft();
-            self.store_draft_remotely();
+        let Some(acct) = self.compose.as_ref().map(|c| c.account) else { return };
+        if self.keep_what_was_written() {
             self.toast(format!("Draft saved in {} › Drafts", self.store.accounts[acct].name));
         }
         self.compose = None;
@@ -2018,7 +2036,7 @@ impl App {
                             _ => {}
                         }
                     }
-                    self.open_compose(c);
+                    self.open_compose(c.begin());
                 } else if url.contains(".example") {
                     self.toast(format!("Demo link, not opened: {url}"));
                 } else if lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
@@ -3012,6 +3030,98 @@ pub(crate) mod tests {
         assert_eq!(drafts, drafts_before + 1);
         let d = a.store.messages.iter().rfind(|m| m.folder == Role::Drafts).unwrap();
         assert_eq!(d.to.first().map(|x| x.addr.as_str()), Some("ada@lindqvist.example"));
+    }
+
+    #[test]
+    fn nothing_written_leaves_no_draft() {
+        let drafts = |a: &App| a.store.messages.iter().filter(|m| m.folder == Role::Drafts && !m.deleted).count();
+        let saved = |a: &App| a.toast.as_ref().is_some_and(|t| t.0.contains("Draft saved"));
+        // A message with people to answer, a file, and a signature to swap.
+        let start = || {
+            let mut a = app();
+            let has_file = |m: &Message| !m.attachments.is_empty() && !m.is_mine() && m.folder == Role::Inbox;
+            let id = a.store.messages.iter().position(has_file).unwrap();
+            a.sel = Some(id);
+            a.store.accounts[a.store.messages[id].account].signature = "Sam\nof the studio".into();
+            a
+        };
+        // Saves itself, as it would a moment after the last key.
+        let autosave = |a: &mut App| {
+            let c = a.compose.as_mut().unwrap();
+            (c.dirty, c.last_edit) = (true, Instant::now() - AUTOSAVE_AFTER * 2);
+            a.tick();
+        };
+        for top in [false, true] {
+            for key in ["ctrl+r", "alt+r", "ctrl+f", "ctrl+n"] {
+                let open = |what: &[&str]| {
+                    let mut a = start();
+                    a.settings.reply_top = top;
+                    let before = drafts(&a);
+                    press(&mut a, key);
+                    what.iter().for_each(|k| press(&mut a, k));
+                    (a, before)
+                };
+                let (mut a, before) = open(&[]);
+                autosave(&mut a);
+                assert_eq!(drafts(&a), before, "{key}: nothing to save");
+                press(&mut a, "esc");
+                assert!(a.compose.is_none() && drafts(&a) == before && !saved(&a), "{key}");
+                // Quitting is the same.
+                let (mut a, before) = open(&[]);
+                a.run(Action::Quit);
+                assert!(a.quit && drafts(&a) == before, "{key}");
+                // Typed, saved by itself, and taken back.
+                let (mut a, before) = open(&[]);
+                a.compose.as_mut().unwrap().field = Field::Body;
+                type_text(&mut a, "x");
+                autosave(&mut a);
+                assert_eq!(drafts(&a), before + 1, "{key}");
+                press(&mut a, "backspace");
+                press(&mut a, "esc");
+                assert_eq!((drafts(&a), saved(&a)), (before, false), "{key}");
+                // Sent from another address, with its signature.
+                let (mut a, before) = open(&[]);
+                a.compose.as_mut().unwrap().field = Field::From;
+                press(&mut a, "right");
+                press(&mut a, "esc");
+                assert_eq!(drafts(&a), before, "{key}: only From is different");
+                // Anything written is kept, and so is what you save yourself.
+                let (mut a, before) = open(&[]);
+                a.compose.as_mut().unwrap().field = Field::Body;
+                type_text(&mut a, "x");
+                press(&mut a, "esc");
+                assert!(drafts(&a) == before + 1 && saved(&a), "{key}");
+                if key != "ctrl+n" {
+                    let (mut a, before) = open(&["ctrl+s", "esc"]);
+                    assert_eq!(drafts(&a), before + 1, "{key}: saved on purpose");
+                    a.compose = None;
+                }
+            }
+        }
+        // Leaving a file out of a forward is a change.
+        let mut a = start();
+        let before = drafts(&a);
+        press(&mut a, "ctrl+f");
+        a.compose.as_mut().unwrap().attachments.clear();
+        press(&mut a, "esc");
+        assert_eq!(drafts(&a), before + 1);
+        // A draft that's only opened stays, and so does what was sent and
+        // taken back, with nothing typed in either.
+        let id = a.store.messages.iter().position(|m| m.folder == Role::Drafts && !m.deleted).unwrap();
+        a.open_draft(id);
+        press(&mut a, "esc");
+        assert_eq!(drafts(&a), before + 1);
+        let mut a = start();
+        let before = drafts(&a);
+        press(&mut a, "ctrl+r");
+        a.run(Action::Send);
+        if a.compose.is_some() {
+            a.run(Action::Send); // it asked first
+        }
+        assert!(a.compose.is_none());
+        press(&mut a, "ctrl+z");
+        press(&mut a, "esc");
+        assert_eq!(drafts(&a), before + 1, "taken back, so it's kept");
     }
 
     #[test]

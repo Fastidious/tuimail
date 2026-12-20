@@ -249,7 +249,7 @@ impl App {
     }
 
     /// Take a message back before it goes: Ctrl+Z after Send.
-    pub(crate) fn unsend(&mut self, id: &str, compose: Box<Compose>) {
+    pub(crate) fn unsend(&mut self, id: &str, mut compose: Box<Compose>) {
         let Some(live) = self.live.as_mut() else { return };
         let Some(i) = live.queue.iter().position(|q| q.item.id == id) else {
             self.toast("Too late to undo: it's sent");
@@ -268,6 +268,7 @@ impl App {
             self.store.messages[d].deleted = false;
         }
         self.contacts = self.store.contacts();
+        compose.keep();
         self.compose = Some(compose);
         self.refresh_folders();
         self.rebuild();

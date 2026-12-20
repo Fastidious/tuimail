@@ -445,7 +445,8 @@ asks for it (Reply-To), or else to its sender.
 - Forwarding keeps the original's attachments, fetched from the server
   while you write.
 - **Ctrl+O** attaches a file · **Ctrl+S** saves a draft (drafts also save
-  themselves while you type) · **Esc** closes and keeps the draft.
+  themselves while you type) · **Esc** closes and keeps the draft. A reply
+  or forward you wrote nothing in isn't kept.
 - **Ctrl+L** encrypts with PGP, and **Ctrl+G** signs without encrypting; see
   [PGP](#pgp).
 - **Ctrl+X** opens the command palette: everything the draft can do, your PGP
