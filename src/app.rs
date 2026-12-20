@@ -8,9 +8,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, Mo
 use ratatui::layout::{Position, Rect};
 
 use crate::color::Depth;
-use crate::compose::{Compose, Field, Remedy, Spot};
+use crate::compose::{Clip, Compose, Field, Remedy, Spot};
 use crate::data::{Attachment, Contact, Message, Role, Store};
-use crate::editor::{LineInput, Outcome};
+use crate::editor::{LineInput, Outcome, Place};
 use crate::fuzzy;
 use crate::glyphs::IconSet;
 use crate::keys::{Action, Key, Keymap, Scope};
@@ -91,6 +91,8 @@ pub struct Hits {
     pub overlay_area: Rect,
     pub compose_area: Rect,
     pub compose_fields: Vec<(Rect, Field)>,
+    /// Text a click can go into, and how far down or sideways it's scrolled.
+    pub compose_text: Vec<(Rect, Field, usize)>,
     pub suggestions: Vec<(Rect, usize)>,
     /// Words marked as misspelt, and the list open under one.
     pub misspelt: Vec<(Rect, Spot)>,
@@ -142,6 +144,8 @@ const SECTIONS: &[(&str, &[Action])] = &[
             Action::SignOnly,
             Action::LookupKeys,
             Action::FixSpelling,
+            Action::SelectText,
+            Action::CopyText,
         ],
     ),
     (
@@ -411,6 +415,10 @@ pub struct App {
     pub sidebar_w: u16,
     pub list_pct: u16,
     pub drag: Option<Divider>,
+    /// Where in which field's text the pointer went down.
+    text_drag: Option<(Field, Place)>,
+    /// Cut or copied while writing.
+    clip: Clip,
     pub toast: Option<(String, Instant, bool)>,
     pub dwell: Option<Instant>,
     pub last_click: Option<(Instant, usize)>,
@@ -519,6 +527,8 @@ impl App {
             sidebar_w: 26,
             list_pct: 45,
             drag: None,
+            text_drag: None,
+            clip: Clip::default(),
             toast: None,
             dwell: None,
             last_click: None,
@@ -1137,6 +1147,7 @@ impl App {
                     return;
                 }
                 if let Some(c) = self.compose.as_deref_mut() {
+                    c.deselect();
                     c.preview = !c.preview;
                     c.field = Field::Body;
                     c.body.scroll = 0;
@@ -1192,6 +1203,21 @@ impl App {
             Action::SignOnly => self.toggle_sign(),
             Action::LookupKeys => self.lookup_keys(),
             Action::FixSpelling => self.fix_spelling(),
+            Action::SelectText => {
+                if let Some(c) = self.compose.as_deref_mut() {
+                    c.toggle_select();
+                }
+            }
+            Action::CopyText => match self.compose.as_deref_mut().and_then(Compose::copy) {
+                Some(text) => {
+                    self.clip.copy(text);
+                    self.toast("Copied · Ctrl+U pastes it");
+                }
+                None => match self.keymap.hint(Action::SelectText) {
+                    k if k.is_empty() => self.toast("Nothing is selected"),
+                    k => self.toast(format!("Nothing is selected · {k} starts")),
+                },
+            },
             Action::CheckSpelling => {
                 self.settings.spelling = !self.settings.spelling;
                 self.chose("spelling");
@@ -1334,6 +1360,7 @@ impl App {
             Action::SignOnly => on(draft?.sign || draft?.encrypt),
             Action::HtmlDefault => parts(self.settings.send_html),
             Action::CheckSpelling => on(self.settings.spelling),
+            Action::SelectText => on(draft?.selecting()),
             Action::ToggleHtml if self.settings.prefer_html => "HTML",
             Action::ToggleHtml => "text",
             Action::Star | Action::ToggleRead => {
@@ -1646,6 +1673,8 @@ impl App {
         if ev.code == KeyCode::Esc {
             if !c.suggestions.is_empty() {
                 c.suggestions.clear();
+            } else if c.selecting() {
+                c.deselect();
             } else if c.preview {
                 c.preview = false;
             } else {
@@ -1662,7 +1691,12 @@ impl App {
             c.set_from(*account, from, self.store.accounts[*account].signature_of(from));
             return;
         }
-        c.handle(ev, &self.contacts);
+        let pastes = ev.code == KeyCode::Char('u') && ev.modifiers.contains(KeyModifiers::CONTROL);
+        let nothing = pastes && c.in_text() && self.clip.text().is_empty();
+        c.handle(ev, &self.contacts, &mut self.clip);
+        if nothing {
+            self.toast("Nothing to paste yet · Ctrl+K cuts");
+        }
     }
 
     // ── palette & pickers ────────────────────────────────────────────────
@@ -2169,6 +2203,9 @@ impl App {
     pub fn on_key(&mut self, ev: KeyEvent) {
         self.touched();
         let key = Key::from_event(&ev);
+        if key != Key::new(KeyCode::Char('k'), KeyModifiers::CONTROL) {
+            self.clip.settle();
+        }
         if self.overlay.is_some() {
             self.key_overlay(&ev, key);
             return;
@@ -2217,6 +2254,7 @@ impl App {
     }
 
     pub fn on_paste(&mut self, text: &str) {
+        self.clip.settle();
         match self.overlay.as_mut() {
             Some(Overlay::AccountSettings(f)) => f.paste(text),
             Some(Overlay::Confirm(_) | Overlay::Keys(_) | Overlay::Headers(_)) => {}
@@ -2510,6 +2548,7 @@ impl App {
     pub fn on_mouse(&mut self, ev: MouseEvent) {
         if !matches!(ev.kind, MouseEventKind::Moved) {
             self.touched();
+            self.clip.settle();
         }
         let pos = Position::new(ev.column, ev.row);
         let down = matches!(ev.kind, MouseEventKind::Down(MouseButton::Left));
@@ -2551,6 +2590,7 @@ impl App {
 
         if let Some(c) = self.compose.as_deref_mut() {
             if down {
+                self.text_drag = None;
                 if let Some(&(_, i)) = self.hits.remedies.iter().find(|(r, _)| r.contains(pos)) {
                     if let Some(fix) = c.fix.as_mut() {
                         fix.sel = i;
@@ -2562,17 +2602,17 @@ impl App {
                 if let Some(&(_, i)) = self.hits.suggestions.iter().find(|(r, _)| r.contains(pos)) {
                     c.suggest_sel = i;
                     c.accept_suggestion();
-                } else if let Some((r, f)) = self.hits.compose_fields.iter().find(|(r, _)| r.contains(pos)) {
+                } else if let Some((_, f)) = self.hits.compose_fields.iter().find(|(r, _)| r.contains(pos)) {
+                    // Where a selection was started, a click is its other end.
+                    if c.field != *f || !c.held() {
+                        c.deselect();
+                    }
                     c.field = *f;
                     c.suggestions.clear();
-                    if *f == Field::Body && !c.preview {
-                        let vrow = (pos.y - r.y) as usize + c.body.scroll;
-                        let x = (pos.x - r.x) as usize;
-                        let segs = c.body.segs();
-                        if let Some(s) = segs.get(vrow.min(segs.len().saturating_sub(1))) {
-                            let len = c.body.seg_text(*s).chars().count();
-                            c.body.set_cursor(s.row, s.start + x.min(len));
-                        }
+                    if let Some(hit) = self.hits.compose_text.iter().find(|(r, t, _)| t == f && r.contains(pos)) {
+                        let at = pointed(c, hit, pos);
+                        c.point(None, at);
+                        self.text_drag = Some((*f, at));
                     }
                     if let Some(&(_, spot)) = self.hits.misspelt.iter().find(|(r, _)| r.contains(pos)) {
                         c.open_fix(&self.spell, spot);
@@ -2581,10 +2621,24 @@ impl App {
             } else if scroll != 0 && self.hits.compose_area.contains(pos) {
                 let code = if scroll > 0 { KeyCode::Down } else { KeyCode::Up };
                 c.fix = None;
+                if c.field != Field::Body {
+                    c.deselect();
+                }
                 c.field = Field::Body;
                 for _ in 0..3 {
-                    c.handle(&KeyEvent::new(code, none), &self.contacts);
+                    c.handle(&KeyEvent::new(code, none), &self.contacts, &mut self.clip);
                 }
+            } else if let (MouseEventKind::Drag(MouseButton::Left), Some((f, from))) = (ev.kind, self.text_drag) {
+                if let Some(hit) = self.hits.compose_text.iter().find(|h| h.1 == f && c.field == f) {
+                    let to = pointed(c, hit, pos);
+                    // A click that trembles isn't a selection.
+                    if to != from || c.selecting() {
+                        c.fix = None;
+                        c.point(Some(from), to);
+                    }
+                }
+            } else if matches!(ev.kind, MouseEventKind::Up(_)) {
+                self.text_drag = None;
             }
             return;
         }
@@ -2668,6 +2722,20 @@ impl App {
             }
             _ => {}
         }
+    }
+}
+
+/// The place under the pointer in the text being written. Past its edges,
+/// it's just out of view, so dragging there scrolls.
+fn pointed(c: &Compose, (r, field, scroll): &(Rect, Field, usize), pos: Position) -> Place {
+    let along = |at: u16, start: u16, len: u16, scroll: usize| match at.checked_sub(start) {
+        None => scroll.saturating_sub(1),
+        Some(d) => scroll + d.min(len) as usize,
+    };
+    if *field == Field::Body {
+        c.place_at(along(pos.y, r.y, r.height, *scroll), pos.x.saturating_sub(r.x) as usize)
+    } else {
+        c.place_at(0, along(pos.x, r.x, r.width, *scroll))
     }
 }
 
@@ -3076,6 +3144,109 @@ pub(crate) mod tests {
 
     fn draft(a: &App) -> &Compose {
         a.compose.as_deref().unwrap()
+    }
+
+    #[test]
+    fn selecting_cutting_and_pasting_while_writing() {
+        use crate::ui::tests::render_text;
+        let body = |a: &App| draft(a).body.text();
+        let toast = |a: &App| a.toast.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        let mut a = writing("one two");
+        press(&mut a, "enter");
+        type_text(&mut a, "three");
+        assert!(render_text(&mut a, 120, 40).contains("Alt+A select"));
+        // Nothing cut yet: Ctrl+U says so and leaves the text be.
+        press(&mut a, "ctrl+u");
+        assert_eq!((body(&a).as_str(), toast(&a).contains("Nothing to paste")), ("one two\nthree", true));
+        press(&mut a, "alt+6");
+        assert!(toast(&a).contains("Alt+A starts"), "{}", toast(&a));
+
+        // Alt+A, plain arrows (up from the first line stays in the text),
+        // and the keys that matter then.
+        press(&mut a, "alt+a");
+        press(&mut a, "up");
+        press(&mut a, "up");
+        assert_eq!((draft(&a).field, draft(&a).body.cursor()), (Field::Body, (0, 0)));
+        let screen = render_text(&mut a, 120, 40);
+        for want in ["Ctrl+K cut", "Alt+6 copy", "Ctrl+U paste", "Esc cancel"] {
+            assert!(screen.contains(want), "{want}: {screen}");
+        }
+        // Esc drops it, and only then closes the window.
+        press(&mut a, "esc");
+        assert!(a.compose.is_some() && !draft(&a).selecting());
+        press(&mut a, "alt+a");
+        press(&mut a, "ctrl+right");
+        press(&mut a, "ctrl+k");
+        assert_eq!((body(&a).as_str(), draft(&a).selecting()), (" two\nthree", false));
+        press(&mut a, "ctrl+end");
+        press(&mut a, "ctrl+u");
+        press(&mut a, "ctrl+u");
+        assert_eq!(body(&a), " two\nthreeoneone");
+        press(&mut a, "ctrl+z");
+        assert_eq!(body(&a), " two\nthreeone", "each paste is undone by itself");
+
+        // Cuts in a row add up; anything in between starts anew.
+        press(&mut a, "ctrl+home");
+        for _ in 0..3 {
+            press(&mut a, "ctrl+k");
+        }
+        assert_eq!((body(&a).as_str(), a.clip.text()), ("", " two\nthreeone"));
+        press(&mut a, "ctrl+u");
+        press(&mut a, "ctrl+home");
+        press(&mut a, "ctrl+k");
+        assert_eq!((body(&a).as_str(), a.clip.text()), ("\nthreeone", " two"));
+
+        // Copied, into the subject, where a line break is a space; what's
+        // selected there makes way for it. The same with the terminal's paste.
+        let mut a = writing("one");
+        press(&mut a, "enter");
+        type_text(&mut a, "two");
+        press(&mut a, "shift+up");
+        press(&mut a, "shift+home");
+        press(&mut a, "alt+6");
+        assert_eq!((body(&a).as_str(), a.clip.text(), draft(&a).selecting()), ("one\ntwo", "one\ntwo", false));
+        a.compose.as_mut().unwrap().field = Field::Subject;
+        type_text(&mut a, "Hi there");
+        press(&mut a, "shift+up");
+        press(&mut a, "ctrl+u");
+        assert_eq!((draft(&a).subject.text().as_str(), draft(&a).field), ("one two", Field::Subject));
+        press(&mut a, "alt+a");
+        press(&mut a, "ctrl+left");
+        a.on_paste("2");
+        assert_eq!(draft(&a).subject.text(), "one 2");
+        // Leaving a field drops what was selected in it.
+        press(&mut a, "alt+a");
+        press(&mut a, "home");
+        press(&mut a, "tab");
+        press(&mut a, "shift+tab");
+        assert!(draft(&a).field == Field::Subject && !draft(&a).selecting());
+
+        // Recipients complete after a cut as they do after typing.
+        a.compose.as_mut().unwrap().field = Field::To;
+        type_text(&mut a, "priyaxx");
+        assert!(draft(&a).suggestions.is_empty());
+        press(&mut a, "shift+left");
+        press(&mut a, "shift+left");
+        press(&mut a, "ctrl+k");
+        assert!(draft(&a).to.text() == "priya" && !draft(&a).suggestions.is_empty());
+        // Alt+A puts them away: the arrows are for the text now.
+        press(&mut a, "alt+a");
+        assert!(draft(&a).suggestions.is_empty() && draft(&a).held());
+
+        // From, with no text of its own, leads to the body. What was cut is
+        // there for the next message.
+        a.compose.as_mut().unwrap().field = Field::From;
+        press(&mut a, "alt+a");
+        assert!(draft(&a).field == Field::Body && draft(&a).held());
+        press(&mut a, "ctrl+p");
+        assert!(draft(&a).preview && !draft(&a).selecting());
+        press(&mut a, "ctrl+k");
+        assert_eq!(body(&a), "one\ntwo", "nothing is cut from the preview");
+        a.compose = None;
+        press(&mut a, "ctrl+n");
+        a.compose.as_mut().unwrap().field = Field::Subject;
+        press(&mut a, "ctrl+u");
+        assert_eq!(draft(&a).subject.text(), "xx");
     }
 
     #[test]

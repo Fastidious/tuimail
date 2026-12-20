@@ -369,8 +369,8 @@ palette, where you can run any action, jump to any folder, switch theme,
 open a link or attachment, or search all mail. Actions are grouped by what
 they're for; type and the best matches come first. An action that switches
 something says what's in effect now, beside its key: the theme, flat or
-threaded, text or HTML. While writing, **Ctrl+K** deletes to the end of the
-line and **Ctrl+X** opens the palette, with what applies to the draft.
+threaded, text or HTML. While writing, **Ctrl+K** cuts and **Ctrl+X** opens
+the palette, with what applies to the draft.
 **F1** lists every key, taken from your own bindings, and **Ctrl+K › About**
 says which version this is.
 
@@ -425,9 +425,21 @@ asks for it (Reply-To), or else to its sender.
   [PGP](#pgp).
 - **Ctrl+X** opens the command palette: everything the draft can do, your PGP
   keys, and the looks.
-- **Ctrl+A** and **Ctrl+E** go to the start and end of the line; **Ctrl+K**
-  deletes from the cursor to the end, **Ctrl+U** to the start, and **Ctrl+W**
-  the word before it. **Ctrl+Z** in the text takes any of that back.
+- **Alt+A** starts selecting, in the text or any field: the arrows and every
+  other key that moves extend it, and **Esc** or **Alt+A** again drops it.
+  Dragging with the mouse selects as well, and so do **Shift** and the arrows
+  where the terminal passes them on. Typing takes the place of what's
+  selected.
+- **Ctrl+K** cuts what's selected, or else from the cursor to the end of the
+  line; pressed again, it adds to what it cut. **Alt+6** copies, and
+  **Ctrl+U** pastes, in this message or another. That's kept inside tuimail;
+  your terminal's own paste works too.
+- **Ctrl+A** and **Ctrl+E** go to the start and end of the line, and
+  **Ctrl+W** deletes the word before the cursor. **Ctrl+Z** in the text takes
+  any change back.
+- If Alt types accented letters, as on a Mac where Option isn't set to be
+  Meta, *Select text* and *Copy what's selected* are in **Ctrl+X**, or give
+  them other keys (`select_text` and `copy_text` in `[keys]`).
 - Recipients complete from people you've written to or heard from.
 - **F7** goes to the next misspelt word; see [Spelling](#spelling).
 

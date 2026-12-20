@@ -138,6 +138,9 @@ fn help_rows(km: &Keymap) -> Vec<HelpRow> {
     writing.extend(fixed(&[
         ("Tab", "next field"),
         ("← →", "From: switch account"),
+        ("Ctrl+K", "cut · or to line end"),
+        ("Ctrl+U", "paste what was cut"),
+        ("Shift+← →", "select too"),
         ("Ctrl+Z", "undo typing"),
         ("Esc", "close, keep draft"),
     ]));
@@ -150,7 +153,7 @@ fn help_rows(km: &Keymap) -> Vec<HelpRow> {
             ("click", "select · twice opens"),
             ("Ctrl+click", "pick several"),
             ("wheel", "scroll under pointer"),
-            ("drag", "pane edges to resize"),
+            ("drag", "resize panes · select"),
         ]),
     );
     let rest: Vec<HelpRow> = Action::ALL

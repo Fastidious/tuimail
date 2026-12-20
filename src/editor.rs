@@ -46,18 +46,163 @@ fn mods(k: &KeyEvent) -> (bool, bool) {
     (k.modifiers.contains(KeyModifiers::CONTROL), k.modifiers.contains(KeyModifiers::ALT))
 }
 
+/// The character of `line`, from `start` on, at a display column; past the
+/// end, the end.
+fn char_at(line: &[char], start: usize, x: usize) -> usize {
+    let mut w = 0;
+    let before = |c: &&char| {
+        w += cw(**c);
+        w <= x
+    };
+    start + line[start..].iter().take_while(before).count()
+}
+
+// ── selecting ────────────────────────────────────────────────────────────
+
+/// A row, and a character in it. A one-line input has only row 0.
+pub type Place = (usize, usize);
+
+/// Where a selection starts. It goes from there to the cursor, and any
+/// change to the text ends it.
+#[derive(Clone, Copy, Debug)]
+pub struct Mark {
+    at: Place,
+    /// Every key that moves extends it, not only the ones with Shift.
+    held: bool,
+}
+
+/// Selecting, cutting and pasting, the same in one line and in many. Keys
+/// come in by `key`; `handle` alone knows nothing of selections, for the
+/// forms that don't show them.
+pub trait Select {
+    fn place(&self) -> Place;
+    /// Move the cursor and leave the mark where it is.
+    fn move_to(&mut self, to: Place);
+    fn mark(&self) -> Option<Mark>;
+    fn set_mark(&mut self, mark: Option<Mark>);
+    fn between(&self, r: Range<Place>) -> String;
+    /// Take text out, as an undo step of its own where there is undo.
+    fn remove(&mut self, r: Range<Place>);
+    /// From the cursor to the end of its line, or the line break if it's
+    /// there already.
+    fn rest_of_line(&self) -> Option<Range<Place>>;
+    fn insert(&mut self, s: &str);
+    fn edit(&mut self, k: &KeyEvent) -> Outcome;
+    /// How many steps can be undone, and going back to that many: what came
+    /// after belongs to the last of them.
+    fn steps(&self) -> usize {
+        0
+    }
+    fn join_steps(&mut self, _to: usize) {}
+
+    /// What's selected, first place first.
+    fn selection(&self) -> Option<Range<Place>> {
+        let (a, b) = (self.mark()?.at, self.place());
+        (a != b).then(|| a.min(b)..a.max(b))
+    }
+
+    /// Whether a selection was started that plain movement extends.
+    fn held(&self) -> bool {
+        self.mark().is_some_and(|m| m.held)
+    }
+
+    /// Start selecting at the cursor, or drop what's selected.
+    fn toggle_mark(&mut self) {
+        let on = self.held() || self.selection().is_some();
+        self.set_mark((!on).then(|| Mark { at: self.place(), held: true }));
+    }
+
+    /// Select from one place to another, where the cursor goes.
+    fn select(&mut self, from: Place, to: Place) {
+        self.move_to(from);
+        self.set_mark(Some(Mark { at: self.place(), held: false }));
+        self.move_to(to);
+    }
+
+    /// Take out what's selected, or the rest of the line.
+    fn cut(&mut self) -> Option<String> {
+        let r = self.selection().or_else(|| self.rest_of_line())?;
+        let text = self.between(r.clone());
+        self.remove(r);
+        Some(text)
+    }
+
+    /// Put text in, in place of what's selected.
+    fn paste(&mut self, text: &str) {
+        match self.selection() {
+            Some(r) => {
+                self.remove(r);
+                let n = self.steps();
+                self.insert(text);
+                self.join_steps(n);
+            }
+            None => self.insert(text),
+        }
+    }
+
+    fn key(&mut self, k: &KeyEvent) -> Outcome {
+        let (ctrl, alt) = mods(k);
+        let moves = match k.code {
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => true,
+            KeyCode::Home | KeyCode::End | KeyCode::PageUp | KeyCode::PageDown => true,
+            KeyCode::Char('a' | 'e') => ctrl,
+            KeyCode::Char('b' | 'f') => alt,
+            _ => false,
+        };
+        if moves {
+            if k.modifiers.contains(KeyModifiers::SHIFT) || self.held() {
+                if self.mark().is_none() {
+                    self.set_mark(Some(Mark { at: self.place(), held: false }));
+                }
+                return self.edit(k);
+            }
+            let selected = self.selection();
+            self.set_mark(None);
+            // ← and → go to the ends of what was selected.
+            let end = match (k.code, selected) {
+                (KeyCode::Left, Some(r)) if !ctrl && !alt => r.start,
+                (KeyCode::Right, Some(r)) if !ctrl && !alt => r.end,
+                _ => return self.edit(k),
+            };
+            self.move_to(end);
+            return Outcome::Moved;
+        }
+        let erases = match k.code {
+            KeyCode::Backspace | KeyCode::Delete => true,
+            KeyCode::Char('h' | 'd' | 'w') => ctrl,
+            _ => false,
+        };
+        let types = match k.code {
+            KeyCode::Char(_) => !ctrl && !alt,
+            KeyCode::Enter => !ctrl,
+            _ => false,
+        };
+        let Some(r) = self.selection().filter(|_| erases || types) else { return self.edit(k) };
+        self.remove(r);
+        if types {
+            let n = self.steps();
+            self.edit(k);
+            self.join_steps(n);
+        }
+        Outcome::Edited
+    }
+}
+
 // ── one line ─────────────────────────────────────────────────────────────
 
 #[derive(Clone, Debug, Default)]
 pub struct LineInput {
     chars: Vec<char>,
     cursor: usize,
+    mark: Option<Mark>,
+    /// Columns out of sight on the left.
+    scroll: usize,
 }
 
 impl LineInput {
     pub fn new(s: &str) -> Self {
         let chars: Vec<char> = s.chars().collect();
-        LineInput { cursor: chars.len(), chars }
+        LineInput { cursor: chars.len(), chars, ..Default::default() }
     }
 
     pub fn text(&self) -> String {
@@ -87,7 +232,7 @@ impl LineInput {
     /// Put other text in place of some, and the cursor after it.
     pub fn replace(&mut self, at: Range<usize>, with: &str) {
         if at.start <= at.end && at.end <= self.chars.len() {
-            self.cut(at.start, at.end);
+            self.erase(at.start, at.end);
             self.cursor = at.start;
             self.insert_str(with);
         }
@@ -98,7 +243,22 @@ impl LineInput {
         self.chars[..self.cursor].iter().map(|c| cw(*c)).sum()
     }
 
+    /// Scroll sideways only as far as it takes to have the cursor within
+    /// `w` columns. Returns the columns out of sight on the left.
+    pub fn scroll_into(&mut self, w: usize) -> usize {
+        let room = w.saturating_sub(1);
+        let (x, all) = (self.cursor_x(), self.chars.iter().map(|c| cw(*c)).sum::<usize>());
+        self.scroll = self.scroll.min(all.saturating_sub(room)).clamp(x.saturating_sub(room), x);
+        self.scroll
+    }
+
+    /// The character at a display column.
+    pub fn char_at(&self, x: usize) -> usize {
+        char_at(&self.chars, 0, x)
+    }
+
     pub fn insert_str(&mut self, s: &str) {
+        self.mark = None;
         for c in s.chars().filter(|c| !c.is_control()) {
             self.chars.insert(self.cursor, c);
             self.cursor += 1;
@@ -110,21 +270,22 @@ impl LineInput {
         let len = self.chars.len();
         match k.code {
             KeyCode::Char(c) if !ctrl && !alt => {
+                self.mark = None;
                 self.chars.insert(self.cursor, c);
                 self.cursor += 1;
                 Outcome::Edited
             }
             KeyCode::Char('a') if ctrl => self.go(0),
             KeyCode::Char('e') if ctrl => self.go(len),
-            KeyCode::Char('u') if ctrl => self.cut(0, self.cursor),
-            KeyCode::Char('k') if ctrl => self.cut(self.cursor, len),
-            KeyCode::Char('w') if ctrl => self.cut(word_left(&self.chars, self.cursor), self.cursor),
-            KeyCode::Char('h') if ctrl => self.cut(self.cursor.saturating_sub(1), self.cursor),
+            KeyCode::Char('u') if ctrl => self.erase(0, self.cursor),
+            KeyCode::Char('k') if ctrl => self.erase(self.cursor, len),
+            KeyCode::Char('w') if ctrl => self.erase(word_left(&self.chars, self.cursor), self.cursor),
+            KeyCode::Char('h') if ctrl => self.erase(self.cursor.saturating_sub(1), self.cursor),
             KeyCode::Char('b') if alt => self.go(word_left(&self.chars, self.cursor)),
             KeyCode::Char('f') if alt => self.go(word_right(&self.chars, self.cursor)),
-            KeyCode::Backspace if alt || ctrl => self.cut(word_left(&self.chars, self.cursor), self.cursor),
-            KeyCode::Backspace => self.cut(self.cursor.saturating_sub(1), self.cursor),
-            KeyCode::Delete => self.cut(self.cursor, (self.cursor + 1).min(len)),
+            KeyCode::Backspace if alt || ctrl => self.erase(word_left(&self.chars, self.cursor), self.cursor),
+            KeyCode::Backspace => self.erase(self.cursor.saturating_sub(1), self.cursor),
+            KeyCode::Delete => self.erase(self.cursor, (self.cursor + 1).min(len)),
             KeyCode::Left if alt || ctrl => self.go(word_left(&self.chars, self.cursor)),
             KeyCode::Right if alt || ctrl => self.go(word_right(&self.chars, self.cursor)),
             KeyCode::Left => self.go(self.cursor.saturating_sub(1)),
@@ -140,13 +301,52 @@ impl LineInput {
         Outcome::Moved
     }
 
-    fn cut(&mut self, from: usize, to: usize) -> Outcome {
+    fn erase(&mut self, from: usize, to: usize) -> Outcome {
         if from >= to {
             return Outcome::Moved;
         }
+        self.mark = None;
         self.chars.drain(from..to);
         self.cursor = from;
         Outcome::Edited
+    }
+}
+
+impl Select for LineInput {
+    fn place(&self) -> Place {
+        (0, self.cursor)
+    }
+
+    fn move_to(&mut self, to: Place) {
+        self.go(to.1);
+    }
+
+    fn mark(&self) -> Option<Mark> {
+        self.mark
+    }
+
+    fn set_mark(&mut self, mark: Option<Mark>) {
+        self.mark = mark;
+    }
+
+    fn between(&self, r: Range<Place>) -> String {
+        self.chars[r.start.1..r.end.1].iter().collect()
+    }
+
+    fn remove(&mut self, r: Range<Place>) {
+        self.erase(r.start.1, r.end.1);
+    }
+
+    fn rest_of_line(&self) -> Option<Range<Place>> {
+        (self.cursor < self.chars.len()).then_some((0, self.cursor)..(0, self.chars.len()))
+    }
+
+    fn insert(&mut self, s: &str) {
+        self.insert_str(&s.replace('\n', " "));
+    }
+
+    fn edit(&mut self, k: &KeyEvent) -> Outcome {
+        self.handle(k)
     }
 }
 
@@ -179,6 +379,7 @@ pub struct TextArea {
     pub height: usize,
     undo: Vec<Snap>,
     last_edit: Option<(Instant, bool)>,
+    mark: Option<Mark>,
 }
 
 impl TextArea {
@@ -194,6 +395,7 @@ impl TextArea {
             height: 10,
             undo: Vec::new(),
             last_edit: None,
+            mark: None,
         }
     }
 
@@ -234,7 +436,9 @@ impl TextArea {
         self.lines.get(row).map(|l| l.iter().collect()).unwrap_or_default()
     }
 
+    /// Called before every change to the text.
     fn snapshot(&mut self, deleting: bool) {
+        self.mark = None;
         let now = Instant::now();
         let fresh = match self.last_edit {
             Some((t, kind)) => kind != deleting || now.duration_since(t) > Duration::from_millis(900),
@@ -250,6 +454,7 @@ impl TextArea {
     }
 
     pub fn undo(&mut self) -> bool {
+        self.mark = None;
         match self.undo.pop() {
             Some(s) => {
                 self.lines = s.lines;
@@ -263,8 +468,10 @@ impl TextArea {
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        // A paste is its own undo step.
+        self.last_edit = None;
         self.snapshot(false);
-        self.last_edit = None; // a paste is its own undo step
+        self.last_edit = None;
         for c in s.chars() {
             match c {
                 '\n' => self.split_line(),
@@ -547,6 +754,14 @@ impl TextArea {
         Outcome::Moved
     }
 
+    /// The place at a visual row and a display column; past the end of
+    /// either, the last there is.
+    pub fn place_at(&self, vrow: usize, x: usize) -> Place {
+        let segs = self.segs();
+        let s = segs[vrow.min(segs.len() - 1)];
+        (s.row, char_at(&self.lines[s.row][..s.end], s.start, x))
+    }
+
     /// Text of a visual segment.
     pub fn seg_text(&self, s: Seg) -> String {
         self.lines[s.row][s.start..s.end].iter().collect()
@@ -560,6 +775,70 @@ impl TextArea {
         } else if v >= self.scroll + h {
             self.scroll = v + 1 - h;
         }
+    }
+}
+
+impl Select for TextArea {
+    fn place(&self) -> Place {
+        self.cursor()
+    }
+
+    fn move_to(&mut self, to: Place) {
+        self.set_cursor(to.0, to.1);
+    }
+
+    fn mark(&self) -> Option<Mark> {
+        self.mark
+    }
+
+    fn set_mark(&mut self, mark: Option<Mark>) {
+        self.mark = mark;
+    }
+
+    fn between(&self, r: Range<Place>) -> String {
+        let part = |row: usize| {
+            let line = &self.lines[row];
+            let from = if row == r.start.0 { r.start.1 } else { 0 };
+            let to = if row == r.end.0 { r.end.1 } else { line.len() };
+            line[from..to].iter().collect::<String>()
+        };
+        (r.start.0..=r.end.0).map(part).collect::<Vec<_>>().join("\n")
+    }
+
+    fn remove(&mut self, r: Range<Place>) {
+        self.last_edit = None;
+        self.snapshot(true);
+        self.last_edit = None;
+        let tail = self.lines[r.end.0].split_off(r.end.1);
+        self.lines[r.start.0].truncate(r.start.1);
+        self.lines[r.start.0].extend(tail);
+        self.lines.drain(r.start.0 + 1..r.end.0 + 1);
+        self.set_cursor(r.start.0, r.start.1);
+    }
+
+    fn rest_of_line(&self) -> Option<Range<Place>> {
+        let (here, len) = ((self.row, self.col), self.lines[self.row].len());
+        if self.col < len {
+            Some(here..(self.row, len))
+        } else {
+            (self.row + 1 < self.lines.len()).then_some(here..(self.row + 1, 0))
+        }
+    }
+
+    fn insert(&mut self, s: &str) {
+        self.insert_str(s);
+    }
+
+    fn edit(&mut self, k: &KeyEvent) -> Outcome {
+        self.handle(k)
+    }
+
+    fn steps(&self) -> usize {
+        self.undo.len()
+    }
+
+    fn join_steps(&mut self, to: usize) {
+        self.undo.truncate(to);
     }
 }
 
@@ -617,6 +896,102 @@ mod tests {
         let mut l = LineInput::new("Teh plan");
         l.replace(0..3, "The");
         assert_eq!((l.text().as_str(), l.cursor()), ("The plan", 3));
+    }
+
+    #[test]
+    fn selecting_cutting_and_pasting() {
+        let with = |code, m| KeyEvent::new(code, m);
+        let (shift, ctrl) = (KeyModifiers::SHIFT, KeyModifiers::CONTROL);
+        let mut t = TextArea::new("one two\nthree\n\nfour");
+        // Shift and an arrow, across lines; nothing is cut by selecting.
+        t.set_cursor(0, 4);
+        t.key(&with(KeyCode::Down, shift));
+        t.key(&with(KeyCode::Right, shift));
+        assert_eq!(t.selection(), Some((0, 4)..(1, 5)));
+        assert_eq!(t.cut().as_deref(), Some("two\nthree"));
+        assert_eq!((t.text().as_str(), t.cursor(), t.selection()), ("one \n\nfour", (0, 4), None));
+        t.undo();
+        assert_eq!(t.text(), "one two\nthree\n\nfour");
+
+        // A mark that plain keys extend, backwards too, to the line's ends
+        // and by words.
+        t.set_cursor(1, 2);
+        t.toggle_mark();
+        assert!(t.held() && t.selection().is_none());
+        t.key(&with(KeyCode::Char('e'), ctrl));
+        assert_eq!(t.selection(), Some((1, 2)..(1, 5)));
+        t.key(&with(KeyCode::Up, KeyModifiers::empty()));
+        t.key(&with(KeyCode::Left, KeyModifiers::ALT));
+        assert_eq!(t.selection(), Some((0, 4)..(1, 2)));
+        t.toggle_mark();
+        assert!(!t.held() && t.selection().is_none());
+
+        // Typing takes the place of what's selected, and is undone with it.
+        for (code, want) in [(KeyCode::Char('X'), "one X\n\nfour"), (KeyCode::Enter, "one \n\n\nfour")] {
+            t.select((0, 4), (1, 5));
+            assert_eq!(t.key(&key(code)), Outcome::Edited);
+            assert_eq!(t.text(), want);
+            t.undo();
+            assert_eq!(t.text(), "one two\nthree\n\nfour");
+        }
+        t.select((1, 5), (0, 4));
+        t.paste("2\n3");
+        assert_eq!((t.text().as_str(), t.cursor()), ("one 2\n3\n\nfour", (1, 1)));
+        t.undo();
+        assert_eq!(t.text(), "one two\nthree\n\nfour");
+        // Erasing takes all of it and no more.
+        for k in [key(KeyCode::Backspace), key(KeyCode::Delete), with(KeyCode::Char('w'), ctrl)] {
+            t.select((0, 3), (2, 0));
+            t.key(&k);
+            assert_eq!(t.text(), "one\nfour");
+            t.undo();
+        }
+
+        // An arrow goes to that end of it; other keys from the cursor.
+        t.select((0, 1), (0, 5));
+        t.key(&key(KeyCode::Left));
+        assert_eq!((t.cursor(), t.selection()), ((0, 1), None));
+        t.select((0, 5), (0, 1));
+        t.key(&key(KeyCode::Right));
+        assert_eq!(t.cursor(), (0, 5));
+        // With nothing selected: the rest of the line, then its break, and
+        // nothing at the very end.
+        assert_eq!(t.cut().as_deref(), Some("wo"));
+        assert_eq!(t.cut().as_deref(), Some("\n"));
+        assert_eq!(t.line(0), "one tthree");
+        t.set_cursor(9, 9);
+        assert_eq!(t.cut(), None);
+
+        let mut l = LineInput::new("Ada Lindqvist, Jo");
+        l.key(&with(KeyCode::Home, shift));
+        l.key(&with(KeyCode::Right, shift));
+        assert_eq!(l.cut().as_deref(), Some("da Lindqvist, Jo"));
+        l.select((0, 0), (0, 9));
+        l.paste("a\nb");
+        assert_eq!((l.text().as_str(), l.cursor()), ("a b", 3));
+        l.select((0, 1), (0, 3));
+        l.key(&key(KeyCode::Char('c')));
+        assert_eq!(l.text(), "ac");
+    }
+
+    #[test]
+    fn places_under_the_pointer() {
+        let mut t = TextArea::new("漢字 one two\n\nend");
+        t.width = 9;
+        // Wide characters take two columns, and half of one is the start.
+        for (at, want) in [((0, 0), (0, 0)), ((0, 1), (0, 0)), ((0, 2), (0, 1)), ((0, 5), (0, 3)), ((1, 1), (0, 8))] {
+            assert_eq!(t.place_at(at.0, at.1), want, "{at:?}");
+        }
+        assert_eq!((t.place_at(2, 7), t.place_at(9, 1), t.place_at(9, 99)), ((1, 0), (2, 1), (2, 3)));
+        // A line scrolls no more than it must to show the cursor.
+        let mut l = LineInput::new(&"x".repeat(30));
+        assert_eq!(l.scroll_into(11), 20);
+        l.set_cursor(25);
+        assert_eq!(l.scroll_into(11), 20, "still in view");
+        l.set_cursor(12);
+        assert_eq!(l.scroll_into(11), 12);
+        l.set("short");
+        assert_eq!((l.scroll_into(11), l.char_at(3), l.char_at(40)), (0, 3, 5));
     }
 
     #[test]

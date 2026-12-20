@@ -66,6 +66,8 @@ pub enum Action {
     LookupKeys,
     FixSpelling,
     CheckSpelling,
+    SelectText,
+    CopyText,
     /// The palette again, from the compose window: the key it has outside
     /// edits text there.
     WritingPalette,
@@ -82,7 +84,7 @@ pub enum Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 60] = [
+    pub const ALL: [Action; 62] = [
         Action::Quit,
         Action::Help,
         Action::About,
@@ -142,6 +144,8 @@ impl Action {
         Action::LookupKeys,
         Action::FixSpelling,
         Action::CheckSpelling,
+        Action::SelectText,
+        Action::CopyText,
         Action::WritingPalette,
     ];
 
@@ -207,6 +211,8 @@ impl Action {
             Action::LookupKeys => "look_up_keys",
             Action::FixSpelling => "fix_spelling",
             Action::CheckSpelling => "check_spelling",
+            Action::SelectText => "select_text",
+            Action::CopyText => "copy_text",
             Action::WritingPalette => "palette_writing",
         }
     }
@@ -273,6 +279,8 @@ impl Action {
             Action::LookupKeys => "Look up keys",
             Action::FixSpelling => "Fix spelling…",
             Action::CheckSpelling => "Check spelling as you write",
+            Action::SelectText => "Select text",
+            Action::CopyText => "Copy what's selected",
         }
     }
 
@@ -294,6 +302,8 @@ impl Action {
             | Action::SignOnly
             | Action::LookupKeys
             | Action::FixSpelling
+            | Action::SelectText
+            | Action::CopyText
             | Action::WritingPalette => Scope::Compose,
             _ => Scope::Main,
         }
@@ -461,6 +471,9 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+g", Action::SignOnly),
     // Ctrl+K deletes to the end of the line there.
     ("ctrl+x", Action::WritingPalette),
+    // As in nano. Ctrl+K cuts and Ctrl+U pastes: the editor's own keys.
+    ("alt+a", Action::SelectText),
+    ("alt+6", Action::CopyText),
     ("f5", Action::Sync),
     ("f7", Action::FixSpelling),
 ];

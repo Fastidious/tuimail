@@ -13,7 +13,7 @@ use super::{account_color, bold, fg, fmt, frame, italic, paint, paint_sel, surfa
 use crate::app::App;
 use crate::compose::{Compose, Field, Fix, Remedy, Spot};
 use crate::data::Addr;
-use crate::editor::LineInput;
+use crate::editor::{LineInput, Select};
 use crate::glyphs::Glyphs;
 use crate::keys::Action;
 use crate::markdown;
@@ -33,6 +33,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
     let r = window(area);
     let bg = surface(p);
     let spelling_key = app.keymap.hint(Action::FixSpelling);
+    let select_key = app.keymap.hint(Action::SelectText);
     let (title, hints, pgp, format, warning) = {
         let c = app.compose.as_deref()?;
         let km = &app.keymap;
@@ -43,6 +44,14 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
         let keyed = app.crypt.secret_for(&c.address(&app.store)).is_some();
         let hints = if c.fix.is_some() {
             vec!["Enter choose".to_string(), hint(Action::FixSpelling, "next"), "Esc close".to_string()]
+        } else if c.selecting() {
+            vec![
+                "Ctrl+K cut".to_string(),
+                hint(Action::CopyText, "copy"),
+                "Ctrl+U paste".to_string(),
+                "Esc cancel".to_string(),
+                if c.held() { "←→↑↓ extend".to_string() } else { String::new() },
+            ]
         } else {
             vec![
                 hint(Action::Send, "send"),
@@ -93,6 +102,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
     paint::put_right(buf, r, r.right().saturating_sub(3), r.bottom() - 1, &format!(" {format} "), italic(p.faint));
 
     let mut fields = Vec::new();
+    let mut texts = Vec::new();
     let mut cursor = None;
     let mut y = inner.y + 1;
     let x_label = inner.x + 2;
@@ -140,13 +150,13 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
                 }
             }
             Field::Subject => {
-                let pos = line(buf, inner, x_val, y, val_w, &c.subject, focused, "No subject", bold(p.strong), p);
+                let (pos, skip) =
+                    line(buf, inner, x_val, y, val_w, &mut c.subject, focused, "No subject", bold(p.strong), p);
+                texts.push((Rect::new(x_val, y, val_w, 1), f, skip));
                 if let Some(sp) = spell {
-                    // Scrolled sideways by as much as the cursor was moved.
-                    let off = c.subject.cursor_x() as i32 - (pos.x - x_val) as i32;
                     let clip = Rect::new(x_val, y, val_w, 1).intersection(inner);
                     for s in c.misspelt_in(sp, Field::Subject, 0) {
-                        mark(buf, clip, y, c.subject.chars(), 0, off, s, &c.fix, p, &mut marks);
+                        mark(buf, clip, y, c.subject.chars(), 0, skip as i32, s, &c.fix, p, &mut marks);
                     }
                 }
                 if focused {
@@ -155,13 +165,14 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
             }
             _ => {
                 let input = match f {
-                    Field::To => &c.to,
-                    Field::Cc => &c.cc,
-                    _ => &c.bcc,
+                    Field::To => &mut c.to,
+                    Field::Cc => &mut c.cc,
+                    _ => &mut c.bcc,
                 };
                 if focused {
                     let ph = if f == Field::To { "Name or address" } else { "" };
-                    let pos = line(buf, inner, x_val, y, val_w, input, true, ph, fg(p.strong), p);
+                    let (pos, skip) = line(buf, inner, x_val, y, val_w, input, true, ph, fg(p.strong), p);
+                    texts.push((Rect::new(x_val, y, val_w, 1), f, skip));
                     cursor = Some(pos);
                     suggest_anchor = Some((x_val, y + 1));
                 } else {
@@ -253,6 +264,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
             }
         } else {
             let pos = body(buf, body_rect, c, focused, spell, &mut marks, p);
+            texts.push((body_rect, Field::Body, c.body.scroll));
             if focused {
                 cursor = Some(pos);
             }
@@ -290,19 +302,31 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
     if let Some(fix) = &c.fix {
         let at = marks.iter().find(|(_, s)| *s == fix.spot).map(|(r, _)| *r);
         remedy_hits = remedies(buf, inner, fix, at, p, g);
-    } else if !marks.is_empty() && !spelling_key.is_empty() {
-        paint::put(buf, r, r.x + 3, r.bottom() - 1, &format!(" {spelling_key} spelling "), italic(p.faint));
+    } else {
+        // Two more keys on the bottom edge, as far as there's room.
+        let mut x = r.x + 3;
+        let end = r.right().saturating_sub(fmt::width(format) as u16 + 6);
+        let spelling = if marks.is_empty() { "" } else { &spelling_key };
+        let select = if c.in_text() && !c.selecting() { &select_key } else { "" };
+        for (k, what) in [(spelling, "spelling"), (select, "select")].into_iter().filter(|(k, _)| !k.is_empty()) {
+            let hint = format!(" {k} {what} ");
+            if x + fmt::width(&hint) as u16 <= end {
+                x = paint::put(buf, r, x, r.bottom() - 1, &hint, italic(p.faint)) + 1;
+            }
+        }
     }
 
     app.hits.misspelt = marks;
     app.hits.remedies = remedy_hits;
     app.hits.compose_area = r;
     app.hits.compose_fields = fields;
+    app.hits.compose_text = texts;
     app.hits.suggestions = sugg_hits;
     cursor
 }
 
-/// A one-line input with horizontal scrolling; returns the cursor position.
+/// A one-line input with horizontal scrolling; returns the cursor position
+/// and the columns scrolled out of sight.
 #[allow(clippy::too_many_arguments)]
 fn line(
     buf: &mut Buffer,
@@ -310,28 +334,33 @@ fn line(
     x: u16,
     y: u16,
     w: u16,
-    input: &LineInput,
+    input: &mut LineInput,
     focused: bool,
     placeholder: &str,
     style: Style,
     p: &Palette,
-) -> Position {
+) -> (Position, usize) {
     if input.is_empty() {
         if !placeholder.is_empty() {
             paint::put_fit(buf, clip, x, y, placeholder, w, italic(p.faint));
         }
-        return Position::new(x, y);
+        return (Position::new(x, y), 0);
     }
     let text = input.text();
-    let cx = input.cursor_x() as u16;
-    let skip = if focused { cx.saturating_sub(w.saturating_sub(1)) } else { 0 };
-    let shown = fmt::skip_cols(&text, skip as usize);
+    let skip = if focused { input.scroll_into(w as usize) } else { 0 };
+    let shown = fmt::skip_cols(&text, skip);
     if focused {
-        paint::put(buf, Rect::new(x, y, w, 1).intersection(clip), x, y, &shown, style);
+        let clip = Rect::new(x, y, w, 1).intersection(clip);
+        paint::put(buf, clip, x, y, &shown, style);
+        if let Some(s) = input.selection()
+            && let Some(r) = span(clip, y, input.chars(), 0, skip as i32, s.start.1, s.end.1)
+        {
+            buf.set_style(r, fg(p.sel_fg).bg(p.sel_bg));
+        }
     } else {
         paint::put_fit(buf, clip, x, y, &shown, w, style);
     }
-    Position::new(x + cx - skip, y)
+    (Position::new(x + (input.cursor_x().saturating_sub(skip)) as u16, y), skip)
 }
 
 /// An unfocused recipient field: names, or addresses, kept short; anything
@@ -353,9 +382,19 @@ fn people(buf: &mut Buffer, clip: Rect, x: u16, y: u16, w: u16, text: &str, p: &
     }
 }
 
-/// Underline a misspelt word, or what there is of it here, in a line whose
-/// characters from `from` on are drawn at `clip`, scrolled sideways by `off`
-/// columns.
+/// Where characters `start..end` are in a line whose characters from `from`
+/// on are drawn at `clip`, scrolled sideways by `off` columns. None if
+/// they're out of sight.
+fn span(clip: Rect, y: u16, line: &[char], from: usize, off: i32, start: usize, end: usize) -> Option<Rect> {
+    let cols = |a: usize, b: usize| line[a..b].iter().map(|c| c.width().unwrap_or(0)).sum::<usize>() as i32;
+    let (start, end) = (start.max(from), end.min(line.len()));
+    let left = cols(from, start) - off;
+    let right = (left + cols(start, end.max(start))).min(clip.width as i32);
+    let left = left.max(0);
+    (right > left).then(|| Rect::new(clip.x + left as u16, y, (right - left) as u16, 1).intersection(clip))
+}
+
+/// Underline a misspelt word, or what there is of it here: see `span`.
 #[allow(clippy::too_many_arguments)]
 fn mark(
     buf: &mut Buffer,
@@ -369,15 +408,7 @@ fn mark(
     p: &Palette,
     marks: &mut Vec<(Rect, Spot)>,
 ) {
-    let cols = |a: usize, b: usize| line[a..b].iter().map(|c| c.width().unwrap_or(0)).sum::<usize>() as i32;
-    let (start, end) = (s.start.max(from), s.end.min(line.len()));
-    let left = cols(from, start) - off;
-    let right = (left + cols(start, end.max(start))).min(clip.width as i32);
-    let left = left.max(0);
-    if right <= left {
-        return;
-    }
-    let r = Rect::new(clip.x + left as u16, y, (right - left) as u16, 1).intersection(clip);
+    let Some(r) = span(clip, y, line, from, off, s.start, s.end) else { return };
     let open = fix.as_ref().is_some_and(|f| f.spot == s);
     let style = if open { bold(p.sel_fg).bg(p.sel_bg) } else { fg(p.flag) };
     buf.set_style(r, style.add_modifier(Modifier::UNDERLINED));
@@ -476,6 +507,28 @@ fn body(
         let line = &c.body.lines()[s.row][..s.end];
         for w in wrong.1.iter().filter(|w| w.start < s.end && w.end > s.start) {
             mark(buf, r, r.y + i as u16, line, s.start, 0, *w, &c.fix, p, marks);
+        }
+    }
+    if let Some(sel) = c.body.selection().filter(|_| focused) {
+        let style = fg(p.sel_fg).bg(p.sel_bg);
+        for (i, s) in segs.iter().skip(c.body.scroll).take(r.height as usize).enumerate() {
+            if !(sel.start.0..=sel.end.0).contains(&s.row) {
+                continue;
+            }
+            let (line, y) = (&c.body.lines()[s.row], r.y + i as u16);
+            let start = if s.row == sel.start.0 { sel.start.1 } else { 0 };
+            let end = if s.row == sel.end.0 { sel.end.1 } else { line.len() };
+            if start <= s.end
+                && let Some(at) = span(r, y, &line[..s.end], s.start, 0, start, end)
+            {
+                buf.set_style(at, style);
+            }
+            // A line break shows as one more column, or an empty line in
+            // the middle would look left out.
+            if s.row < sel.end.0 && s.end == line.len() {
+                let x = r.x + fmt::width(&c.body.seg_text(*s)) as u16;
+                buf.set_style(Rect::new(x, y, 1, 1).intersection(r), style);
+            }
         }
     }
     let (v, x) = c.body.cursor_visual();

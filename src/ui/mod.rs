@@ -936,6 +936,80 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn dragging_selects_text_and_it_shows() {
+        use crate::compose::Field;
+        use crate::editor::Select;
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let left = MouseButton::Left;
+        let mouse = |a: &mut App, kind, column, row| {
+            a.on_mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::empty() });
+        };
+        // The cells on the selection's background, row by row.
+        let lit = |a: &mut App| {
+            let mut t = Terminal::new(TestBackend::new(120, 40)).unwrap();
+            t.draw(|f| draw(f, a)).unwrap();
+            let (buf, r, bg) = (t.backend().buffer().clone(), a.hits.compose_area, a.theme().p.sel_bg);
+            let row =
+                |y| (r.left()..r.right()).map(|x| &buf[(x, y)]).filter(|c| c.bg == bg).map(|c| c.symbol()).collect();
+            (r.top()..r.bottom()).map(|y| -> String { row(y) }).filter(|s| !s.is_empty()).collect::<Vec<_>>()
+        };
+        let long = format!("漢字 one\n\ntwo teh\n{}", "line\n".repeat(60));
+        let mut a = spelling(0, IconSet::Unicode, Depth::True, &long);
+        assert!(lit(&mut a).is_empty());
+        let body = a.hits.compose_text.iter().find(|h| h.1 == Field::Body).unwrap().0;
+
+        // From after the second wide character to the third line, over a
+        // misspelt word; the line breaks in it show.
+        mouse(&mut a, MouseEventKind::Down(left), body.x + 4, body.y);
+        assert!(lit(&mut a).is_empty(), "a click selects nothing");
+        mouse(&mut a, MouseEventKind::Drag(left), body.x + 5, body.y + 2);
+        mouse(&mut a, MouseEventKind::Up(left), body.x + 5, body.y + 2);
+        assert_eq!(lit(&mut a), [" one ", " ", "two t"]);
+        // With the button up, moving about changes nothing.
+        mouse(&mut a, MouseEventKind::Drag(left), body.x, body.y + 5);
+        assert_eq!(lit(&mut a).len(), 3);
+        // A click on the misspelt word opens its list; dragging from there
+        // selects from where it went down.
+        let at = a.hits.misspelt[0].0;
+        mouse(&mut a, MouseEventKind::Down(left), at.x + 1, at.y);
+        mouse(&mut a, MouseEventKind::Drag(left), at.x + 1, at.y);
+        assert!(a.compose.as_ref().unwrap().fix.is_some());
+        mouse(&mut a, MouseEventKind::Drag(left), at.x + 3, at.y);
+        assert!(a.compose.as_ref().unwrap().fix.is_none());
+        assert_eq!(lit(&mut a), ["eh"]);
+
+        // Past the bottom edge it scrolls on, a line at a time.
+        for _ in 0..5 {
+            mouse(&mut a, MouseEventKind::Drag(left), body.x, body.bottom() + 1);
+            lit(&mut a);
+        }
+        assert_eq!(a.compose.as_ref().unwrap().body.scroll, 5);
+        // After Alt+A, a click is the other end.
+        mouse(&mut a, MouseEventKind::Down(left), body.x, body.y);
+        a.run(Action::SelectText);
+        lit(&mut a);
+        mouse(&mut a, MouseEventKind::Down(left), body.x + 2, body.y + 1);
+        assert_eq!(lit(&mut a), ["line ", "li"]);
+
+        // In a subject longer than its field, too: the text stays put under
+        // the pointer.
+        let c = a.compose.as_mut().unwrap();
+        c.deselect();
+        c.field = Field::Subject;
+        c.subject.set(&format!("{}end", "0123456789".repeat(20)));
+        lit(&mut a);
+        let (r, _, skip) = *a.hits.compose_text.iter().find(|h| h.1 == Field::Subject).unwrap();
+        assert!(skip > 100);
+        mouse(&mut a, MouseEventKind::Down(left), r.x + 30, r.y);
+        for x in [25, 20] {
+            mouse(&mut a, MouseEventKind::Drag(left), r.x + x, r.y);
+            assert_eq!(lit(&mut a)[0].len(), 30 - x as usize);
+        }
+        let s = a.compose.as_ref().unwrap().subject.selection().unwrap();
+        assert_eq!((s.start.1, s.end.1), (skip + 20, skip + 30));
+    }
+
+    #[test]
     fn the_spelling_list_fits_everywhere() {
         use crate::keys::Action::FixSpelling;
         let body = format!("teh start\n{}and the eror", "a line\n".repeat(60));

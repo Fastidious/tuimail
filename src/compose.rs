@@ -7,7 +7,7 @@ use chrono::Local;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::data::{Addr, Attachment, Contact, Message, Role, Store};
-use crate::editor::{LineInput, Outcome, TextArea};
+use crate::editor::{LineInput, Outcome, Place, Select, TextArea};
 use crate::markdown;
 use crate::spell::{self, Spelling};
 
@@ -56,6 +56,37 @@ pub struct Fix {
     pub word: String,
     pub remedies: Vec<Remedy>,
     pub sel: usize,
+}
+
+/// What was last cut or copied while writing. It's there for the next
+/// message too.
+#[derive(Default)]
+pub struct Clip {
+    text: String,
+    /// The last key cut something: another cut right after it adds to that.
+    growing: bool,
+}
+
+impl Clip {
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn copy(&mut self, text: String) {
+        *self = Clip { text, growing: false };
+    }
+
+    fn cut(&mut self, text: &str) {
+        if !std::mem::replace(&mut self.growing, true) {
+            self.text.clear();
+        }
+        self.text.push_str(text);
+    }
+
+    /// Something else was done: the next cut starts anew.
+    pub fn settle(&mut self) {
+        self.growing = false;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -288,6 +319,7 @@ impl Compose {
         let i = f.iter().position(|x| *x == self.field).unwrap_or(0) as isize;
         self.field = f[(i + dir).clamp(0, f.len() as isize - 1) as usize];
         self.suggestions.clear();
+        self.deselect();
     }
 
     /// Tab: like an arrow, but empty Cc and Bcc are skipped (↓ or a click
@@ -312,6 +344,7 @@ impl Compose {
         }
         self.field = f[i as usize];
         self.suggestions.clear();
+        self.deselect();
     }
 
     pub fn input(&mut self) -> Option<&mut LineInput> {
@@ -321,6 +354,93 @@ impl Compose {
             Field::Bcc => Some(&mut self.bcc),
             Field::Subject => Some(&mut self.subject),
             _ => None,
+        }
+    }
+
+    // ── selecting ────────────────────────────────────────────────────────
+
+    /// The text that has the keys, unless it's only being previewed.
+    fn editor(&mut self) -> Option<&mut dyn Select> {
+        match self.field {
+            Field::Body if self.preview => None,
+            Field::Body => Some(&mut self.body),
+            _ => self.input().map(|i| i as &mut dyn Select),
+        }
+    }
+
+    fn text_here(&self) -> Option<&dyn Select> {
+        match self.field {
+            Field::To => Some(&self.to),
+            Field::Cc => Some(&self.cc),
+            Field::Bcc => Some(&self.bcc),
+            Field::Subject => Some(&self.subject),
+            Field::Body if !self.preview => Some(&self.body),
+            _ => None,
+        }
+    }
+
+    /// Whether the keys go to text.
+    pub fn in_text(&self) -> bool {
+        self.text_here().is_some()
+    }
+
+    /// Whether plain movement extends a selection.
+    pub fn held(&self) -> bool {
+        self.text_here().is_some_and(|t| t.held())
+    }
+
+    /// Whether something is selected, or about to be.
+    pub fn selecting(&self) -> bool {
+        self.text_here().is_some_and(|t| t.held() || t.selection().is_some())
+    }
+
+    /// Start selecting at the cursor, or stop. Where there's no text to
+    /// select, that's in the body.
+    pub fn toggle_select(&mut self) {
+        if !self.in_text() {
+            self.field = Field::Body;
+            self.preview = false;
+        }
+        self.suggestions.clear();
+        if let Some(t) = self.editor() {
+            t.toggle_mark();
+        }
+    }
+
+    pub fn deselect(&mut self) {
+        for input in [&mut self.to, &mut self.cc, &mut self.bcc, &mut self.subject] {
+            input.set_mark(None);
+        }
+        self.body.set_mark(None);
+    }
+
+    /// What's selected, which then no longer is.
+    pub fn copy(&mut self) -> Option<String> {
+        let t = self.text_here()?;
+        let text = t.between(t.selection()?);
+        self.deselect();
+        Some(text)
+    }
+
+    /// The place in the text with the keys at a visual row and column.
+    pub fn place_at(&self, row: usize, x: usize) -> Place {
+        match self.field {
+            Field::To => (0, self.to.char_at(x)),
+            Field::Cc => (0, self.cc.char_at(x)),
+            Field::Bcc => (0, self.bcc.char_at(x)),
+            Field::Subject => (0, self.subject.char_at(x)),
+            _ => self.body.place_at(row, x),
+        }
+    }
+
+    /// The pointer went to a place, dragged from another or not. With a
+    /// selection under way, that's where it goes to now.
+    pub fn point(&mut self, from: Option<Place>, to: Place) {
+        let held = self.held();
+        let Some(t) = self.editor() else { return };
+        match from {
+            Some(from) if !held => t.select(from, to),
+            _ => t.move_to(to),
         }
     }
 
@@ -393,6 +513,7 @@ impl Compose {
             Field::Subject => self.subject.set_cursor(spot.end),
             _ => self.body.set_cursor(spot.row, spot.end),
         }
+        self.deselect();
         self.field = spot.field;
         self.preview = false;
         self.typing = false;
@@ -550,7 +671,7 @@ impl Compose {
     }
 
     /// Keys that edit the compose window. Returns true when handled.
-    pub fn handle(&mut self, k: &KeyEvent, contacts: &[Contact]) -> bool {
+    pub fn handle(&mut self, k: &KeyEvent, contacts: &[Contact], clip: &mut Clip) -> bool {
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         // Suggestions take the arrows and Enter while they're showing.
@@ -580,6 +701,26 @@ impl Compose {
                 self.preview = false; // typing goes back to editing
             } else if self.field == Field::Body {
                 return true;
+            }
+        }
+        if ctrl && let Some(text) = self.editor() {
+            match k.code {
+                KeyCode::Char('k') => {
+                    if let Some(cut) = text.cut() {
+                        clip.cut(&cut);
+                        self.touched();
+                        self.typing = true;
+                        self.suggest(contacts);
+                    }
+                    return true;
+                }
+                KeyCode::Char('u') => {
+                    if !clip.text().is_empty() {
+                        self.paste(clip.text(), contacts);
+                    }
+                    return true;
+                }
+                _ => {}
             }
         }
         match self.field {
@@ -635,11 +776,11 @@ impl Compose {
                     self.body.scroll = (self.body.scroll as isize + d).max(0) as usize;
                     return true;
                 }
-                if k.code == KeyCode::Up && self.body.cursor_vrow() == 0 {
+                if k.code == KeyCode::Up && !shift && !self.body.held() && self.body.cursor_vrow() == 0 {
                     self.move_field(-1);
                     return true;
                 }
-                match self.body.handle(k) {
+                match self.body.key(k) {
                     Outcome::Edited => {
                         self.touched();
                         self.typing = true;
@@ -653,6 +794,15 @@ impl Compose {
                 }
             }
             _ => {
+                // In one line, selecting up is to its start and down to its end.
+                let mut k = *k;
+                if shift || self.held() {
+                    match k.code {
+                        KeyCode::Up => k.code = KeyCode::Home,
+                        KeyCode::Down => k.code = KeyCode::End,
+                        _ => {}
+                    }
+                }
                 match k.code {
                     KeyCode::Up => {
                         self.move_field(-1);
@@ -665,7 +815,7 @@ impl Compose {
                     _ => {}
                 }
                 let Some(input) = self.input() else { return false };
-                match input.handle(k) {
+                match input.key(&k) {
                     Outcome::Edited => {
                         self.touched();
                         self.typing = true;
@@ -686,11 +836,11 @@ impl Compose {
         match self.field {
             Field::Body => {
                 self.preview = false;
-                self.body.insert_str(text);
+                self.body.paste(text);
             }
             _ => {
                 if let Some(i) = self.input() {
-                    i.insert_str(&text.replace('\n', " "));
+                    i.paste(text);
                 }
                 self.suggest(contacts);
             }
@@ -809,10 +959,10 @@ mod tests {
         let mut c = Compose::new(0, "");
         c.field = Field::To;
         for ch in "pri".chars() {
-            c.handle(&KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()), &contacts);
+            c.handle(&KeyEvent::new(KeyCode::Char(ch), KeyModifiers::empty()), &contacts, &mut Clip::default());
         }
         assert_eq!(c.suggestions.first().map(|a| a.addr.as_str()), Some("priya@harbourworks.example"));
-        c.handle(&KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &contacts);
+        c.handle(&KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()), &contacts, &mut Clip::default());
         assert_eq!(c.to.text(), "Priya Raman <priya@harbourworks.example>, ");
     }
 
