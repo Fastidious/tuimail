@@ -224,9 +224,159 @@ fn wrap(body: &str, room: usize) -> Vec<&str> {
     out
 }
 
+// ── re-wrapping while writing ────────────────────────────────────────────
+
+/// Whether text at the start of a line would make it a list item.
+fn is_item(text: &str) -> bool {
+    let first = text.split(' ').next().unwrap_or("");
+    let number = first.trim_end_matches(['.', ')']);
+    matches!(first, "-" | "*" | "+" | "•")
+        || (number.len() + 1 == first.len() && number.len() <= 3 && number.parse::<u16>().is_ok())
+}
+
+/// Which paragraph each line is in, for those that can be re-wrapped: runs
+/// of lines at one quote depth. Not lists, code, tables, headings,
+/// signatures, nor the headers of a forwarded message.
+pub fn paragraphs(lines: &[String]) -> Vec<Option<usize>> {
+    #[derive(PartialEq)]
+    enum In {
+        Text,
+        /// Left alone up to the next empty line.
+        Block,
+        Fence,
+        Signature,
+    }
+    let mut out = Vec::with_capacity(lines.len());
+    let (mut state, mut depth, mut n) = (In::Text, 0, 0);
+    for line in lines {
+        let (d, text) = quote_of(line);
+        let forwarded = text.starts_with("-----");
+        if d != depth || (forwarded && state == In::Signature) {
+            (state, depth) = (In::Text, d);
+            n += 1;
+        }
+        let fence = text.trim_start().starts_with("```");
+        let keep = match state {
+            In::Fence => {
+                if fence {
+                    state = In::Text;
+                }
+                true
+            }
+            In::Signature => true,
+            _ if text == SIG => {
+                state = In::Signature;
+                true
+            }
+            _ if fence => {
+                state = In::Fence;
+                true
+            }
+            _ if text.trim().is_empty() => {
+                state = In::Text;
+                true
+            }
+            In::Block => true,
+            In::Text if forwarded || is_item(text) || text.starts_with("From: ") => {
+                state = In::Block;
+                true
+            }
+            In::Text => {
+                text.starts_with([' ', '\t', '|', '#'])
+                    || (d == 0 && text.starts_with("On ") && text.trim_end().ends_with("wrote:"))
+            }
+        };
+        if keep {
+            n += 1;
+        }
+        out.push((!keep).then_some(n));
+    }
+    out
+}
+
+/// One paragraph's lines put together again. Quoted, it's broken to fit
+/// `width`, with the quote marks on every line; your own text becomes one
+/// line, which wraps by itself here and is flowed when it goes.
+pub fn rewrap(lines: &[String], width: usize) -> Vec<String> {
+    let depth = lines.first().map_or(0, |l| quote_of(l).0);
+    let mut words: Vec<String> = Vec::new();
+    for line in lines {
+        for w in quote_of(line).1.split([' ', '\t']).filter(|w| !w.is_empty()) {
+            // A line can't start with what would be read as something else
+            // there, so that stays with the word before it.
+            let glued = w.starts_with(['>', '|', '#']) || w.starts_with("```") || w.starts_with("-----") || is_item(w);
+            match words.last_mut().filter(|_| glued) {
+                Some(last) => *last = format!("{last} {w}"),
+                None => words.push(w.to_string()),
+            }
+        }
+    }
+    if depth == 0 {
+        return vec![words.join(" ")];
+    }
+    let room = width.saturating_sub(depth + 1).max(20);
+    let mut out: Vec<String> = Vec::new();
+    for w in words {
+        match out.last_mut().filter(|l| l.width() + 1 + w.width() <= room) {
+            Some(l) => {
+                l.push(' ');
+                l.push_str(&w);
+            }
+            None => out.push(w),
+        }
+    }
+    out.iter().map(|l| quoted(depth, l)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn lines(s: &str) -> Vec<String> {
+        s.split('\n').map(String::from).collect()
+    }
+
+    #[test]
+    fn rewrapping_keeps_the_marks_where_they_belong() {
+        let combed = "> > one two three four five six\n> > seven\n>> eighteen nine ten";
+        assert_eq!(rewrap(&lines(combed), 24), [">> one two three four", ">> five six seven", ">> eighteen nine ten"]);
+        // Again, it changes nothing, and nor does sending it.
+        let long = format!("> {}", "some words - and > others 3. of > all - kinds ".repeat(12));
+        let once = rewrap(&lines(&long), WIDTH);
+        assert!(once.len() > 5 && once.iter().all(|l| l.starts_with("> ") && l.width() <= WIDTH), "{once:?}");
+        let paras = paragraphs(&once);
+        assert!(paras.iter().all(|p| p.is_some() && *p == paras[0]), "still one paragraph");
+        assert_eq!(rewrap(&once, WIDTH), once);
+        assert_eq!(encode(&once.join("\n")), once.join("\n"));
+        // Unquoted text is left for the format to wrap.
+        assert_eq!(rewrap(&lines("one two\nthree\n four"), 10), ["one two three four"]);
+    }
+
+    #[test]
+    fn only_paragraphs_are_rewrapped() {
+        let text = "Hi\nthere\n\nOn Monday, Ada wrote:\n> one\n> two\n>> deeper\n> back\n>\n> - item\n> its rest\n>\n> next\n> ```\n> code\n>\n> ```\n> | a |\n>     indented\n> 12. twelve\n\nMine\n-- \nSam\n\nPhone\n---------- Forwarded message ----------\nFrom: a\nTo: b\n\nBody\ntext";
+        let all = lines(text);
+        let mut groups: Vec<Vec<&str>> = Vec::new();
+        let mut last = None;
+        for (l, p) in all.iter().zip(paragraphs(&all)) {
+            if p.is_some() && p == last {
+                groups.last_mut().unwrap().push(l);
+            } else if p.is_some() {
+                groups.push(vec![l]);
+            }
+            last = p;
+        }
+        let want: [&[&str]; 7] = [
+            &["Hi", "there"],
+            &["> one", "> two"],
+            &[">> deeper"],
+            &["> back"],
+            &["> next"],
+            &["Mine"],
+            &["Body", "text"],
+        ];
+        assert_eq!(groups, want);
+    }
 
     #[test]
     fn soft_breaks_join_and_hard_ones_stay() {

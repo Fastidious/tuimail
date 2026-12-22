@@ -146,6 +146,7 @@ const SECTIONS: &[(&str, &[Action])] = &[
             Action::FixSpelling,
             Action::SelectText,
             Action::CopyText,
+            Action::Rewrap,
             Action::Maximise,
         ],
     ),
@@ -1251,6 +1252,12 @@ impl App {
             Action::SignOnly => self.toggle_sign(),
             Action::LookupKeys => self.lookup_keys(),
             Action::FixSpelling => self.fix_spelling(),
+            Action::Rewrap => {
+                if self.compose.as_deref_mut().is_some_and(|c| !c.rewrap()) {
+                    let send = self.keymap.hint(Action::Send);
+                    self.toast(format!("No paragraph to re-wrap here · {send} sends"));
+                }
+            }
             Action::SelectText => match self.compose.as_deref_mut() {
                 Some(c) => c.toggle_select(),
                 None => self.select_in_message(),

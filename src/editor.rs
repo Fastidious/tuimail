@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use unicode_width::UnicodeWidthChar;
 
+use crate::flowed;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Outcome {
     Edited,
@@ -430,6 +432,53 @@ impl TextArea {
         self.set_cursor(row, 0);
         self.col = at.start + new.len();
         self.lines[row].splice(at, new);
+    }
+
+    /// Put a paragraph's lines together again, or every paragraph's in what's
+    /// selected, as one undo step: see `flowed::rewrap`. The cursor goes on
+    /// to what follows. From an empty line it's the next paragraph. None if
+    /// there's no paragraph here, or else whether anything changed.
+    pub fn rewrap(&mut self) -> Option<bool> {
+        let text: Vec<String> = (0..self.lines.len()).map(|r| self.line(r)).collect();
+        let paras = flowed::paragraphs(&text);
+        let rows = match self.selection() {
+            Some(s) => s.start.0..s.end.0 + usize::from(s.end.1 > 0),
+            None => {
+                let empty = |l: &String| l.trim_matches(['>', ' ']).is_empty();
+                let at = (self.row..text.len()).find(|&r| !empty(&text[r]))?;
+                at..at + 1
+            }
+        };
+        let mut ids: Vec<usize> = paras[rows].iter().flatten().copied().collect();
+        ids.dedup();
+        let width = self.width.min(flowed::WIDTH);
+        let mut lines = self.lines.clone();
+        let mut after = None;
+        // From the end back, so the rows before stay where they are.
+        for id in ids.iter().rev() {
+            let start = paras.iter().position(|p| *p == Some(*id))?;
+            let end = start + paras[start..].iter().take_while(|p| **p == Some(*id)).count();
+            let new = flowed::rewrap(&text[start..end], width);
+            // Where the last one ends, moved by what the others gain or lose.
+            let grew = new.len() as isize - (end - start) as isize;
+            after = Some(after.unwrap_or(end as isize) + grew);
+            lines.splice(start..end, new.iter().map(|l| l.chars().collect()));
+        }
+        let after = after? as usize;
+        let changed = lines != self.lines;
+        if changed {
+            self.last_edit = None;
+            self.snapshot(false);
+            self.last_edit = None;
+            self.lines = lines;
+        }
+        self.mark = None;
+        if after < self.lines.len() {
+            self.set_cursor(after, 0);
+        } else {
+            self.set_cursor(after - 1, usize::MAX);
+        }
+        Some(changed)
     }
 
     pub fn line(&self, row: usize) -> String {

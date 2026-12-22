@@ -126,6 +126,6 @@ reply_all = ["ctrl+shift+r", "alt+r"]
 # star toggle_read select_all mark_all_read spam not_spam unsubscribe stop_waiting
 # open_html toggle_html html_default open_text load_pictures
 # full_header all_headers search_server send save_draft attach preview plain_text encrypt sign
-# look_up_keys fix_spelling check_spelling select_text copy_text maximise check_mail add_account account_settings sign_in remove_account
+# look_up_keys fix_spelling check_spelling select_text copy_text rewrap maximise check_mail add_account account_settings sign_in remove_account
 # new_folder rename_folder delete_folder toggle_mute empty_trash empty_spam
 # pgp_keys make_pgp_key export_pgp_key back_up_pgp_key import_pgp_key

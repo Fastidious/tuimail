@@ -434,8 +434,8 @@ skips empty Cc and Bcc; **↓** reaches them). On From, **← →** changes the
 account or alias and swaps its signature in. A reply goes where the message
 asks for it (Reply-To), or else to its sender.
 
-- **Ctrl+Y** sends (so do **Ctrl+Enter**, where the terminal passes it on,
-  and **Ctrl+J**). It asks first if there's no subject,
+- **Ctrl+Y** sends (so does **Ctrl+Enter**, where the terminal passes it on
+  as itself). It asks first if there's no subject,
   or if you mention an attachment and nothing is attached.
 - You write plain text. Your message goes out as that text, with an HTML
   part made from its Markdown beside it, so `**bold**` is bold for people
@@ -473,6 +473,12 @@ asks for it (Reply-To), or else to its sender.
   another. What you select and then cut or copy goes to the system's clipboard
   too; cutting to the end of a line leaves that alone. Your terminal's own
   paste brings in text from other apps.
+- **Ctrl+J** re-wraps the paragraph the cursor is in, or every one in what's
+  selected, as in nano: a quote's broken lines are put together and broken
+  again to fit, with the `>` marks on each. Then it goes on to the next, so
+  pressing it again works down a quote. Text that isn't quoted, as in a
+  forwarded message, becomes one line that wraps by itself. Lists, code,
+  tables, headings and signatures stay as they are.
 - **Ctrl+A** and **Ctrl+E** go to the start and end of the line, and
   **Ctrl+W** deletes the word before the cursor. **Ctrl+Z** in the text takes
   any change back.

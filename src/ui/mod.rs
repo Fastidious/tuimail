@@ -920,6 +920,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rewrapping_is_offered_in_a_quote_and_marks_every_row() {
+        for w in [80, 120] {
+            let mut a = app(0, IconSet::Unicode, Depth::True, false);
+            a.run(Action::New);
+            let c = a.compose.as_deref_mut().unwrap();
+            c.field = crate::compose::Field::Body;
+            c.body = crate::editor::TextArea::new(&format!("> {}\n\nmine", "word ".repeat(60).trim_end()));
+            assert_eq!(render_text(&mut a, w, 40).contains("Ctrl+J re-wrap"), w == 120, "where there is room: {w}");
+            let key = ratatui::crossterm::event::KeyEvent::new(
+                ratatui::crossterm::event::KeyCode::Char('j'),
+                ratatui::crossterm::event::KeyModifiers::CONTROL,
+            );
+            a.on_key(key);
+            let screen = render_text(&mut a, w, 40);
+            assert!(!screen.contains("Ctrl+J re-wrap"), "past the quote: {screen}");
+            let rows: Vec<&str> = screen.lines().filter(|l| l.contains("word word")).collect();
+            assert!(rows.len() > 3 && rows.iter().all(|l| l.contains("> word")), "{w}: {screen}");
+        }
+    }
+
+    #[test]
     fn the_header_names_you_without_your_address() {
         use crate::data::{Addr, Alias, Role};
         let mut a = app(0, IconSet::Unicode, Depth::True, false);

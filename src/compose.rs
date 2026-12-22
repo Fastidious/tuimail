@@ -446,6 +446,25 @@ impl Compose {
         Some(text)
     }
 
+    /// Re-wrap the paragraph the cursor is in, or what's selected. False if
+    /// there's none.
+    pub fn rewrap(&mut self) -> bool {
+        if self.field != Field::Body || self.preview {
+            return false;
+        }
+        match self.body.rewrap() {
+            Some(true) => self.touched(),
+            Some(false) => {}
+            None => return false,
+        }
+        true
+    }
+
+    /// Whether the cursor is in quoted text.
+    pub fn in_quote(&self) -> bool {
+        self.field == Field::Body && !self.preview && self.body.lines()[self.body.cursor().0].starts_with(&['>'])
+    }
+
     /// The place in the text with the keys at a visual row and column.
     pub fn place_at(&self, row: usize, x: usize) -> Place {
         match self.field {
@@ -1087,6 +1106,34 @@ mod tests {
         assert!(matches!(c.check(), Ok(Some(_))), "forgotten attachment");
         c.body = TextArea::new("See you Saturday");
         assert_eq!(c.check(), Ok(None));
+    }
+
+    #[test]
+    fn rewrapping_walks_down_a_quote() {
+        let quote = "> one two\n> three\n>\n> - a list\n> stays\n>\n> four\n> five\n\nmine";
+        let mut c = Compose::new(0, "");
+        c.body = TextArea::new(quote);
+        assert!(!c.rewrap(), "the cursor isn't in the text");
+        c.field = Field::Body;
+        assert!(c.in_quote() && c.rewrap() && c.dirty);
+        assert!(c.body.text().starts_with("> one two three\n>\n> - a list\n> stays\n"));
+        assert_eq!(c.body.cursor(), (1, 0));
+        assert!(!c.rewrap(), "next is a list");
+        // From an empty line, the next paragraph; then on to the last.
+        c.body.set_cursor(4, 0);
+        assert!(c.rewrap() && c.body.text().ends_with("\n> four five\n\nmine"));
+        assert!(c.rewrap() && !c.in_quote());
+        assert_eq!(c.body.cursor(), (7, 4));
+        // Each was a step to undo, and going over tidy text isn't one.
+        assert!(c.body.undo() && c.body.undo() && !c.body.undo());
+        assert_eq!(c.body.text(), quote);
+        // Everything selected, at once.
+        c.body.select((0, 3), (7, 2));
+        assert!(c.rewrap());
+        assert_eq!(c.body.text(), "> one two three\n>\n> - a list\n> stays\n>\n> four five\n\nmine");
+        assert_eq!(c.body.cursor(), (6, 0));
+        assert!(!c.selecting() && c.body.undo());
+        assert_eq!(c.body.text(), quote);
     }
 
     #[test]

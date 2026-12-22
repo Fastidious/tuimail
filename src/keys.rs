@@ -69,6 +69,8 @@ pub enum Action {
     CheckSpelling,
     SelectText,
     CopyText,
+    /// Put a quoted paragraph's broken lines together again.
+    Rewrap,
     /// More room for the message, or for the compose window.
     Maximise,
     /// The palette again, from the compose window: the key it has outside
@@ -89,7 +91,7 @@ pub enum Scope {
 }
 
 impl Action {
-    pub const ALL: [Action; 64] = [
+    pub const ALL: [Action; 65] = [
         Action::Quit,
         Action::Help,
         Action::About,
@@ -152,6 +154,7 @@ impl Action {
         Action::CheckSpelling,
         Action::SelectText,
         Action::CopyText,
+        Action::Rewrap,
         Action::Maximise,
         Action::WritingPalette,
     ];
@@ -221,6 +224,7 @@ impl Action {
             Action::CheckSpelling => "check_spelling",
             Action::SelectText => "select_text",
             Action::CopyText => "copy_text",
+            Action::Rewrap => "rewrap",
             Action::Maximise => "maximise",
             Action::WritingPalette => "palette_writing",
         }
@@ -291,6 +295,7 @@ impl Action {
             Action::CheckSpelling => "Check spelling as you write",
             Action::SelectText => "Select text",
             Action::CopyText => "Copy what's selected",
+            Action::Rewrap => "Re-wrap the paragraph",
             Action::Maximise => "Maximise or restore",
         }
     }
@@ -313,6 +318,7 @@ impl Action {
             | Action::SignOnly
             | Action::LookupKeys
             | Action::FixSpelling
+            | Action::Rewrap
             | Action::WritingPalette => Scope::Compose,
             Action::SelectText | Action::CopyText | Action::Maximise => Scope::Text,
             _ => Scope::Main,
@@ -469,11 +475,12 @@ const DEFAULTS: &[(&str, Action)] = &[
     ("ctrl+b", Action::FullHeader),
     ("ctrl+h", Action::AllHeaders),
     ("ctrl+t", Action::PlainText),
-    // Some terminals keep Ctrl+Enter for themselves; Ctrl+Y and Ctrl+J reach
-    // every app. The first is the one the hints show.
+    // Some terminals keep Ctrl+Enter for themselves, or pass it on as Ctrl+J;
+    // Ctrl+Y reaches every app. The first is the one the hints show.
     ("ctrl+y", Action::Send),
     ("ctrl+enter", Action::Send),
-    ("ctrl+j", Action::Send),
+    // As in nano.
+    ("ctrl+j", Action::Rewrap),
     ("ctrl+s", Action::SaveDraft),
     ("ctrl+o", Action::Attach),
     ("ctrl+p", Action::Preview),
@@ -617,9 +624,10 @@ mod tests {
     fn mail_sends_with_a_key_every_terminal_passes() {
         let km = Keymap::defaults();
         assert_eq!(km.hint(Action::Send), "Ctrl+Y");
-        for k in ["ctrl+y", "ctrl+enter", "ctrl+j"] {
+        for k in ["ctrl+y", "ctrl+enter"] {
             assert_eq!(km.lookup(Key::parse(k).unwrap(), true), Some(Action::Send), "{k}");
         }
+        assert_eq!(km.lookup(Key::parse("ctrl+j").unwrap(), true), Some(Action::Rewrap));
         // Ctrl+E still ends the line while writing, and archives outside it.
         assert_eq!(km.lookup(Key::parse("ctrl+e").unwrap(), true), None);
         assert_eq!(km.lookup(Key::parse("ctrl+e").unwrap(), false), Some(Action::Archive));

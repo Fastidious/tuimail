@@ -42,6 +42,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
     let resize = if app.big_compose { "restore" } else { "maximise" };
     let spelling_key = app.keymap.hint(Action::FixSpelling);
     let select_key = app.keymap.hint(Action::SelectText);
+    let rewrap_key = app.keymap.hint(Action::Rewrap);
     let (title, hints, pgp, format, warning) = {
         let c = app.compose.as_deref()?;
         let km = &app.keymap;
@@ -330,7 +331,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
             .into_iter()
             .filter(|(k, _)| !k.is_empty())
             .map(|(k, what)| format!("{k} {what}"));
-        for hint in more.chain(left_over.iter().filter(|h| !h.is_empty()).cloned()) {
+        let rewrap = (c.in_quote() && !rewrap_key.is_empty()).then(|| format!("{rewrap_key} re-wrap"));
+        for hint in more.chain(left_over.iter().filter(|h| !h.is_empty()).cloned()).chain(rewrap) {
             let hint = format!(" {hint} ");
             if x + fmt::width(&hint) as u16 <= end {
                 x = paint::put(buf, r, x, r.bottom() - 1, &hint, italic(p.faint)) + 1;
