@@ -54,17 +54,17 @@ pub struct MsgRow {
 #[derive(Clone, Debug)]
 pub enum Row {
     Header(Bucket),
-    /// The space around a header.
+    /// The space above a header.
     Gap,
     Msg(MsgRow),
 }
 
-/// A header with space below it, and above it unless it's the first.
+/// A header right above its messages, with space over it unless it's the first.
 fn push_header(rows: &mut Vec<Row>, b: Bucket) {
     if !rows.is_empty() {
         rows.push(Row::Gap);
     }
-    rows.extend([Row::Header(b), Row::Gap]);
+    rows.push(Row::Header(b));
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -816,13 +816,13 @@ impl App {
     }
 
     /// How many messages a page up and a page down are from the selected
-    /// one. The list holds `list_page` rows, headers and the space around
+    /// one. The list holds `list_page` rows, headers and the space above
     /// them too, so both ends of a page are on screen and no mail is skipped.
     fn pages(&self) -> (isize, isize) {
         let Some(s) = self.sel.and_then(|id| self.row_of(id)) else { return (1, 1) };
         let msgs = |rows: &[Row]| rows.iter().filter(|r| matches!(r, Row::Msg(_))).count().max(1) as isize;
-        // Going up, a message can bring its header and a gap with it.
-        let top = (s + 3).saturating_sub(self.list_page).min(s);
+        // Going up, a message can bring its header with it.
+        let top = (s + 2).saturating_sub(self.list_page).min(s);
         let bottom = (s + self.list_page).clamp(s + 1, self.rows.len());
         (msgs(&self.rows[top..s]), msgs(&self.rows[s + 1..bottom]))
     }

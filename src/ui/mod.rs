@@ -869,15 +869,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn headers_in_the_list_have_space_around_them() {
+    fn headers_in_the_list_have_space_above_them() {
         use crate::app::Row;
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         for (threaded, h) in [14, 24, 44].into_iter().flat_map(|h| [(false, h), (true, h)]) {
             let mut a = app(0, IconSet::Unicode, Depth::True, threaded);
-            // Below the first, above and below the others, and nowhere else.
+            // Above all but the first, and nowhere else.
             let heads: Vec<usize> = (0..a.rows.len()).filter(|&i| matches!(a.rows[i], Row::Header(_))).collect();
             assert!(heads.len() > 2 && heads[0] == 0);
-            let want: Vec<usize> = heads.iter().flat_map(|&h| [h.wrapping_sub(1), h + 1]).skip(1).collect();
+            let want: Vec<usize> = heads.iter().skip(1).map(|&h| h - 1).collect();
             let gaps: Vec<usize> = (0..a.rows.len()).filter(|&i| matches!(a.rows[i], Row::Gap)).collect();
             assert_eq!(gaps, want);
 
@@ -906,16 +906,16 @@ pub(crate) mod tests {
             }
             key(&mut a, KeyCode::End);
             render_text(&mut a, 120, h);
-            let under = |a: &App, i: usize| matches!(&a.rows[i + 2], Row::Msg(m) if Some(m.id) == a.sel);
+            let under = |a: &App, i: usize| matches!(&a.rows[i + 1], Row::Msg(m) if Some(m.id) == a.sel);
             for _ in 0..ids.len() {
                 key(&mut a, KeyCode::Up);
                 render_text(&mut a, 120, h);
                 if let Some(&i) = heads.iter().find(|&&i| under(&a, i)) {
-                    // The smallest windows have no room for all three rows.
-                    assert!(a.list_offset <= i || a.list_page < 3, "its header is in view");
+                    // The smallest windows have no room for both rows.
+                    assert!(a.list_offset <= i || a.list_page < 2, "its header is in view");
                 }
             }
-            assert!(a.list_offset == 0 || a.list_page < 3);
+            assert!(a.list_offset == 0 || a.list_page < 2);
         }
     }
 

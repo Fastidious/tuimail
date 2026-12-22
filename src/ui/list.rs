@@ -79,7 +79,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &App, p: &Palette, g: &Glyphs) 
     if let Some(s) = app.sel.and_then(|id| app.row_of(id)) {
         // The first message under a header brings the header with it.
         off = off.min(match rows[..s] {
-            [.., Row::Header(_), Row::Gap] => s - 2,
+            [.., Row::Header(_)] => s - 1,
             _ => s,
         });
         while off < s && (s - off + 1) as u16 > avail {
