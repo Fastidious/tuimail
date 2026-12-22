@@ -624,6 +624,13 @@ fn flag_text(f: &Flag<'_>) -> String {
     }
 }
 
+/// A message's Gmail labels. Gmail quotes its own, as in "\\Inbox", and
+/// imap-proto leaves the backslash escaped.
+fn labels_of(f: &Fetch) -> Option<Vec<String>> {
+    let plain = |l: &str| if l.starts_with("\\\\") { l[1..].to_string() } else { l.to_string() };
+    f.gmail_labels().map(|l| l.iter().map(|x| plain(x)).collect())
+}
+
 fn gmail_role(labels: &[String], flags: &[String]) -> &'static str {
     let has = |l: &str| labels.iter().any(|x| x.eq_ignore_ascii_case(l));
     if has("\\Draft") || flags.iter().any(|f| f == "\\Draft") {
@@ -1766,8 +1773,7 @@ impl Worker {
         let uid = f.uid?;
         let h = f.header().map(mime::parse_header).unwrap_or_default();
         let flags: Vec<String> = f.flags().map(|x| flag_text(&x)).collect();
-        let labels: Vec<String> =
-            f.gmail_labels().map(|l| l.iter().map(|s| s.to_string()).collect()).unwrap_or_default();
+        let labels = labels_of(f).unwrap_or_default();
         let role = if self.caps.gmail && self.plan.path("archive").is_some_and(|p| p == path) {
             gmail_role(&labels, &flags).to_string()
         } else {
@@ -1896,8 +1902,7 @@ impl Worker {
                     let mut old: Vec<String> =
                         old_flags.split_whitespace().filter(|x| *x != "\\Recent").map(str::to_string).collect();
                     old.sort();
-                    let labels: Option<Vec<String>> =
-                        f.gmail_labels().map(|l| l.iter().map(|s| s.to_string()).collect());
+                    let labels = labels_of(f);
                     let labels_changed = labels.as_ref().is_some_and(|l| l.join("\u{1e}") != *old_labels);
                     if labels_changed {
                         // Not Gmail's own, like \\Inbox: those only say where
@@ -2319,7 +2324,7 @@ impl Worker {
         for (uid, id) in rows {
             let Some(f) = fetched.iter().find(|f| f.uid == Some(*uid)) else { continue };
             let flags: Vec<String> = f.flags().map(|x| flag_text(&x)).collect();
-            let labels: Option<Vec<String>> = f.gmail_labels().map(|l| l.iter().map(|s| s.to_string()).collect());
+            let labels = labels_of(f);
             let role = if self.caps.gmail && self.plan.path("archive").is_some_and(|p| p == mailbox) {
                 labels.as_ref().map(|l| gmail_role(l, &flags).to_string())
             } else {
@@ -3377,6 +3382,28 @@ mod tests {
         assert_eq!(has("Trash"), 1, "the late one");
         h.send(Op::Stop);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gmails_own_labels_say_where_mail_is() {
+        let (mut w, ops, _events, keys) = gmail_worker(4);
+        ask(&w, &ops, &keys, Change { seen: Some(true), add_labels: vec!["Travel".into()], ..Default::default() });
+        let (_, end) = against(&mut w, |command| {
+            // Quoted, as Gmail sends them, and bare.
+            let on = [r#""\\Important" "\\Inbox""#, r#""\\Sent" "Travel""#, r"\Inbox", r#""Travel""#];
+            Say::Ok(match command {
+                c if c.starts_with("UID FETCH") => {
+                    (1..=4).map(|u| format!("* {u} FETCH (UID {u} FLAGS () X-GM-LABELS ({}))\r\n", on[u - 1])).collect()
+                }
+                _ => String::new(),
+            })
+        });
+        end.unwrap();
+        let rows: Vec<MessageRow> = keys.iter().map(|k| w.cache.message(*k).unwrap().unwrap()).collect();
+        let roles: Vec<&str> = rows.iter().map(|r| r.role.as_str()).collect();
+        assert_eq!(roles, ["inbox", "sent", "inbox", "archive"]);
+        assert_eq!(rows[0].labels, ["\\Important", "\\Inbox"]);
+        assert_eq!(rows[1].labels, ["\\Sent", "Travel"]);
     }
 
     #[test]

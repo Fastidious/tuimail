@@ -14,6 +14,8 @@ use crate::sync::Change;
 
 /// Bumped when what the cache keeps changes enough to fetch it again.
 const VERSION: i64 = 2;
+/// Bumped when what's kept only needs putting right, by `Cache::repair`.
+const REPAIRED: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS folders (
@@ -307,7 +309,6 @@ impl Cache {
                  DROP TABLE IF EXISTS pending; DROP TABLE IF EXISTS contacts; \
                  DROP TABLE IF EXISTS unsent;",
             )?;
-            conn.pragma_update(None, "user_version", VERSION)?;
         }
         conn.execute_batch(SCHEMA)?;
         // Added later: kept rows start without it (NULL: not known yet).
@@ -324,7 +325,29 @@ impl Cache {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS messages_reply_to_unknown ON messages (account, date) WHERE reply_to IS NULL",
         )?;
-        Ok(Cache { conn })
+        let mut cache = Cache { conn };
+        if version < REPAIRED {
+            cache.transaction(Cache::repair)?;
+        }
+        Ok(cache)
+    }
+
+    /// Gmail's own labels were kept with their backslash doubled, so its
+    /// Inbox, Sent and Drafts were all taken for Archive. Only what changes
+    /// is fetched again, so the rows kept are put right here.
+    fn repair(&self) -> rusqlite::Result<()> {
+        self.conn.execute_batch(
+            r"UPDATE messages SET labels =
+                  substr(replace(char(30) || labels, char(30) || '\\', char(30) || '\'), 2)
+              WHERE instr(char(30) || labels, char(30) || '\\') > 0;
+              UPDATE messages SET role = CASE
+                  WHEN instr(char(30) || labels || char(30), char(30) || '\Draft' || char(30)) > 0 THEN 'drafts'
+                  WHEN instr(char(30) || labels || char(30), char(30) || '\Inbox' || char(30)) > 0 THEN 'inbox'
+                  WHEN instr(char(30) || labels || char(30), char(30) || '\Sent' || char(30)) > 0 THEN 'sent'
+                  ELSE role END
+              WHERE role = 'archive' AND labels != '';",
+        )?;
+        self.conn.pragma_update(None, "user_version", REPAIRED)
     }
 
     pub fn open_default() -> Result<Cache, String> {
@@ -843,6 +866,32 @@ mod tests {
         let kept = format!("'bo@example.net'{UNIT}'bo@example.net'{SEP}Cy{UNIT}cy@example.net{SEP}di@example.net");
         let read: Vec<String> = split_addrs(&kept).iter().map(Addr::full).collect();
         assert_eq!(read, ["bo@example.net", "Cy <cy@example.net>", "di@example.net"]);
+    }
+
+    #[test]
+    fn older_caches_learn_where_gmails_mail_is() {
+        let dir = std::env::temp_dir().join(format!("tuimail-cache-labels-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("mail.sqlite");
+        let c = Cache::open(&path).unwrap();
+        let put = |uid, role: &str, labels: &[&str]| {
+            let labels = labels.iter().map(|l| l.to_string()).collect();
+            c.put(&MessageRow { role: role.into(), labels, ..row(uid, "from before") }).unwrap()
+        };
+        let ids = [
+            put(1, "archive", &[r"\\Important", r"\\Inbox"]),
+            put(2, "archive", &["Travel", r"\\Sent"]),
+            put(3, "archive", &["Inbox", r"\\Important"]),
+            put(4, "trash", &[r"\\Inbox"]),
+        ];
+        c.conn.pragma_update(None, "user_version", VERSION).unwrap();
+        drop(c);
+        let c = Cache::open(&path).unwrap();
+        let now = ids.map(|id| c.message(id).unwrap().unwrap());
+        assert_eq!(now.each_ref().map(|r| r.role.as_str()), ["inbox", "sent", "archive", "trash"]);
+        assert_eq!(now[0].labels, [r"\Important", r"\Inbox"]);
+        assert_eq!(now[1].labels, ["Travel", r"\Sent"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
