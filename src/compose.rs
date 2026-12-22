@@ -170,7 +170,7 @@ fn sig_block(sig: &str) -> String {
 }
 
 fn quote(text: &str) -> String {
-    text.lines().map(|l| if l.is_empty() { ">".into() } else { format!("> {l}") }).collect::<Vec<_>>().join("\n")
+    text.lines().map(|l| crate::flowed::tidy_marks(&format!("> {l}"))).collect::<Vec<_>>().join("\n")
 }
 
 fn prefixed(prefix: &str, subject: &str) -> String {
@@ -1106,6 +1106,31 @@ mod tests {
         assert!(matches!(c.check(), Ok(Some(_))), "forgotten attachment");
         c.body = TextArea::new("See you Saturday");
         assert_eq!(c.check(), Ok(None));
+    }
+
+    #[test]
+    fn marks_on_marks_have_no_space_between() {
+        assert_eq!(quote("a\n\n> b\n>\n> > c\n>> d"), "> a\n>\n>> b\n>>\n>>> c\n>>> d");
+        // A draft from before: the lines that aren't re-wrapped as well.
+        let old = "> > one\n> > two\n> >\n> > - item\n> >\n> > three\n> > four";
+        let new = ">> one two\n>>\n>> - item\n>>\n>> three four";
+        let mut c = Compose::new(0, "");
+        c.field = Field::Body;
+        c.body = TextArea::new(old);
+        c.body.select((0, 0), (6, 8));
+        assert!(c.rewrap());
+        assert_eq!(c.body.text(), new);
+        assert!(c.body.undo() && c.body.text() == old);
+        // A paragraph at a time, the empty lines on the way.
+        c.body = TextArea::new("> > one\n> > two\n> >\n> > three\n> > four");
+        c.body.set_cursor(0, 0);
+        assert!(c.rewrap() && c.rewrap());
+        assert_eq!(c.body.text(), ">> one two\n>>\n>> three four");
+        // Only marks to tidy is still something done.
+        c.body = TextArea::new("> > - item\n> >");
+        c.body.select((0, 0), (1, 3));
+        assert!(c.rewrap());
+        assert_eq!(c.body.text(), ">> - item\n>>");
     }
 
     #[test]

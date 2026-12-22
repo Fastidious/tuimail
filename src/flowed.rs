@@ -126,6 +126,12 @@ fn quoted(depth: usize, text: &str) -> String {
     s
 }
 
+/// A line with its quote marks together: "> > a" becomes ">> a".
+pub fn tidy_marks(line: &str) -> String {
+    let (depth, text) = quote_of(line);
+    quoted(depth, text)
+}
+
 /// Quote depth and what follows the marks: "> > a" and ">> a" are both
 /// (2, "a").
 fn quote_of(line: &str) -> (usize, &str) {
@@ -334,6 +340,23 @@ mod tests {
 
     fn lines(s: &str) -> Vec<String> {
         s.split('\n').map(String::from).collect()
+    }
+
+    #[test]
+    fn marks_are_put_together() {
+        for (from, to) in [
+            ("> > a", ">> a"),
+            ("> >", ">>"),
+            ("> > > ", ">>>"),
+            (">", ">"),
+            (">   a", ">   a"),
+            (" a > b", " a > b"),
+            ("", ""),
+            ("> > -- ", ">> -- "),
+        ] {
+            assert_eq!(tidy_marks(from), to);
+            assert_eq!(tidy_marks(to), to);
+        }
     }
 
     #[test]

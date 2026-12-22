@@ -58,6 +58,7 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
                 "Ctrl+K cut".to_string(),
                 hint(Action::CopyText, "copy"),
                 "Ctrl+U paste".to_string(),
+                if c.field == Field::Body { hint(Action::Rewrap, "re-wrap") } else { String::new() },
                 "Esc cancel".to_string(),
                 if c.held() { "←→↑↓ extend".to_string() } else { String::new() },
             ]
@@ -331,7 +332,9 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
             .into_iter()
             .filter(|(k, _)| !k.is_empty())
             .map(|(k, what)| format!("{k} {what}"));
-        let rewrap = (c.in_quote() && !rewrap_key.is_empty()).then(|| format!("{rewrap_key} re-wrap"));
+        // While selecting, it's among the keys above.
+        let rewrap =
+            (c.in_quote() && !c.selecting() && !rewrap_key.is_empty()).then(|| format!("{rewrap_key} re-wrap"));
         for hint in more.chain(left_over.iter().filter(|h| !h.is_empty()).cloned()).chain(rewrap) {
             let hint = format!(" {hint} ");
             if x + fmt::width(&hint) as u16 <= end {

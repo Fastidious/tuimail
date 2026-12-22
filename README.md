@@ -478,7 +478,8 @@ asks for it (Reply-To), or else to its sender.
   again to fit, with the `>` marks on each. Then it goes on to the next, so
   pressing it again works down a quote. Text that isn't quoted, as in a
   forwarded message, becomes one line that wraps by itself. Lists, code,
-  tables, headings and signatures stay as they are.
+  tables, headings and signatures stay as they are, but for `> >` becoming
+  `>>`.
 - **Ctrl+A** and **Ctrl+E** go to the start and end of the line, and
   **Ctrl+W** deletes the word before the cursor. **Ctrl+Z** in the text takes
   any change back.

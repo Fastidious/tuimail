@@ -3351,6 +3351,25 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn ctrl_j_rewraps_every_paragraph_selected() {
+        let mut a = writing("");
+        let quote = "> one\n> two\n>\n> three\n> four\n\n> five\n> six";
+        let body = &mut a.compose.as_deref_mut().unwrap().body;
+        *body = crate::editor::TextArea::new(quote);
+        body.set_cursor(0, 0);
+        press(&mut a, "alt+a");
+        for _ in 0..4 {
+            press(&mut a, "down");
+        }
+        press(&mut a, "end");
+        press(&mut a, "ctrl+j");
+        assert_eq!(draft(&a).body.text(), "> one two\n>\n> three four\n\n> five\n> six");
+        assert!(!draft(&a).selecting());
+        press(&mut a, "ctrl+z");
+        assert_eq!(draft(&a).body.text(), quote);
+    }
+
+    #[test]
     fn selecting_cutting_and_pasting_while_writing() {
         use crate::ui::tests::render_text;
         let body = |a: &App| draft(a).body.text();
@@ -3371,9 +3390,11 @@ pub(crate) mod tests {
         press(&mut a, "up");
         press(&mut a, "up");
         assert_eq!((draft(&a).field, draft(&a).body.cursor()), (Field::Body, (0, 0)));
-        let screen = render_text(&mut a, 120, 40);
-        for want in ["Ctrl+K cut", "Alt+6 copy", "Ctrl+U paste", "Esc cancel"] {
-            assert!(screen.contains(want), "{want}: {screen}");
+        for w in [80, 120] {
+            let screen = render_text(&mut a, w, 40);
+            for want in ["Ctrl+K cut", "Alt+6 copy", "Ctrl+U paste", "Ctrl+J re-wrap", "Esc cancel"] {
+                assert_eq!(screen.matches(want).count(), 1, "{w}, {want}: {screen}");
+            }
         }
         // Esc drops it, and only then closes the window.
         press(&mut a, "esc");
@@ -3442,6 +3463,7 @@ pub(crate) mod tests {
         assert_eq!((draft(&a).subject.text().as_str(), draft(&a).field), ("one two", Field::Subject));
         press(&mut a, "alt+a");
         press(&mut a, "ctrl+left");
+        assert!(!render_text(&mut a, 120, 40).contains("re-wrap"), "only in the text");
         a.on_paste("2");
         assert_eq!(draft(&a).subject.text(), "one 2");
         // Leaving a field drops what was selected in it.

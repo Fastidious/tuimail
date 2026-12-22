@@ -436,8 +436,9 @@ impl TextArea {
 
     /// Put a paragraph's lines together again, or every paragraph's in what's
     /// selected, as one undo step: see `flowed::rewrap`. The cursor goes on
-    /// to what follows. From an empty line it's the next paragraph. None if
-    /// there's no paragraph here, or else whether anything changed.
+    /// to what follows. From an empty line it's the next paragraph. Lines
+    /// gone over that aren't in one only have their quote marks put together.
+    /// None if there's nothing to do here, or else whether anything changed.
     pub fn rewrap(&mut self) -> Option<bool> {
         let text: Vec<String> = (0..self.lines.len()).map(|r| self.line(r)).collect();
         let paras = flowed::paragraphs(&text);
@@ -446,13 +447,19 @@ impl TextArea {
             None => {
                 let empty = |l: &String| l.trim_matches(['>', ' ']).is_empty();
                 let at = (self.row..text.len()).find(|&r| !empty(&text[r]))?;
-                at..at + 1
+                self.row..at + 1
             }
         };
-        let mut ids: Vec<usize> = paras[rows].iter().flatten().copied().collect();
+        let mut ids: Vec<usize> = paras[rows.clone()].iter().flatten().copied().collect();
         ids.dedup();
         let width = self.width.min(flowed::WIDTH);
         let mut lines = self.lines.clone();
+        for r in rows.clone().filter(|&r| paras[r].is_none()) {
+            lines[r] = flowed::tidy_marks(&text[r]).chars().collect();
+        }
+        if ids.is_empty() && lines == self.lines {
+            return None;
+        }
         let mut after = None;
         // From the end back, so the rows before stay where they are.
         for id in ids.iter().rev() {
@@ -464,7 +471,7 @@ impl TextArea {
             after = Some(after.unwrap_or(end as isize) + grew);
             lines.splice(start..end, new.iter().map(|l| l.chars().collect()));
         }
-        let after = after? as usize;
+        let after = after.map_or(rows.end, |a| a as usize);
         let changed = lines != self.lines;
         if changed {
             self.last_edit = None;
