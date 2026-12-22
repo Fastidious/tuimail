@@ -1396,6 +1396,27 @@ mod tests {
         assert_eq!(note, "Encrypted to Jonas Weber and you · signed");
         assert!(!warn);
 
+        // Encrypting signs as well, so signing is offered only without it.
+        // Every key is in view, the last ones on the bottom edge.
+        let keys = |app: &mut App, w: u16, want: &[&str]| {
+            let screen = crate::ui::tests::render_text(app, w, 40);
+            for k in want {
+                assert!(screen.contains(k), "{k} at {w}: {screen}");
+            }
+            screen
+        };
+        let screen = keys(&mut app, 120, &["Ctrl+L don't encrypt", "Ctrl+S save", "F6 maximise ─ Esc close"]);
+        assert!(!screen.contains("Ctrl+G"), "{screen}");
+        app.toggle_encrypt();
+        for w in [106, 120] {
+            keys(&mut app, w, &["Ctrl+L encrypt   Ctrl+G sign", "Ctrl+S save", "F6 maximise ─ Esc close"]);
+        }
+        app.toggle_sign();
+        keys(&mut app, 120, &["Ctrl+L encrypt   Ctrl+G unsign", "Ctrl+S save", "Esc close"]);
+        keys(&mut app, 80, &["Esc close"]);
+        app.toggle_sign();
+        app.toggle_encrypt();
+
         // Ctrl+L leaves it readable by all; Ctrl+G signs it all the same.
         let mut ctrl = |c: char| {
             let key = ratatui::crossterm::event::KeyCode::Char(c);

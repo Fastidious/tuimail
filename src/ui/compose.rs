@@ -71,8 +71,13 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
                 } else {
                     String::new()
                 },
+                // Encrypting signs as well.
+                if keyed && !c.encrypt {
+                    hint(Action::SignOnly, if c.sign { "unsign" } else { "sign" })
+                } else {
+                    String::new()
+                },
                 hint(Action::SaveDraft, "save"),
-                "Esc close".to_string(),
             ]
         };
         let format = if c.html { "text and HTML" } else { "plain text only" };
@@ -237,6 +242,8 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
     let foot_y = inner.bottom().saturating_sub(1);
     let body_rect = Rect::new(x_label, y + 1, inner.right().saturating_sub(x_label + 2), foot_y.saturating_sub(y + 2));
     let mut x = x_label;
+    // Keys there's no room for go on the bottom edge.
+    let mut left_over: &[String] = &[];
     if let Some(fix) = &c.fix {
         let room = inner.right().saturating_sub(x_label + 2) / 2;
         x = paint::put_fit(buf, inner, x, foot_y, &format!("“{}”", fix.word), room, bold(p.flag)) + 3;
@@ -246,9 +253,10 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
         paint::put_fit(buf, inner, x + 1, foot_y, wmsg, inner.right().saturating_sub(x + 3), bold(p.flag));
     } else {
         let end = inner.right();
-        for h in hints.iter().filter(|h| !h.is_empty()) {
+        for (i, h) in hints.iter().enumerate().filter(|(_, h)| !h.is_empty()) {
             let w = fmt::width(h) as u16;
             if x + w + 2 > end {
+                left_over = &hints[i..];
                 break;
             }
             let (k, rest) = h.split_once(' ').unwrap_or((h, ""));
@@ -316,10 +324,14 @@ pub fn render(buf: &mut Buffer, area: Rect, app: &mut App, p: &Palette, g: &Glyp
         let end = r.right().saturating_sub(fmt::width(format) as u16 + 6);
         let spelling = if marks.is_empty() { "" } else { &spelling_key };
         let select = if c.in_text() && !c.selecting() { &select_key } else { "" };
-        for (k, what) in
-            [(spelling, "spelling"), (select, "select"), (&size_key, resize)].into_iter().filter(|(k, _)| !k.is_empty())
-        {
-            let hint = format!(" {k} {what} ");
+        // While selecting, Esc only ends that.
+        let esc = if c.selecting() { "" } else { "Esc" };
+        let more = [(spelling, "spelling"), (select, "select"), (&size_key, resize), (esc, "close")]
+            .into_iter()
+            .filter(|(k, _)| !k.is_empty())
+            .map(|(k, what)| format!("{k} {what}"));
+        for hint in more.chain(left_over.iter().filter(|h| !h.is_empty()).cloned()) {
+            let hint = format!(" {hint} ");
             if x + fmt::width(&hint) as u16 <= end {
                 x = paint::put(buf, r, x, r.bottom() - 1, &hint, italic(p.faint)) + 1;
             }
