@@ -1520,7 +1520,21 @@ impl App {
     }
 
     fn delete(&mut self) {
-        let ids = self.targets();
+        // A draft is discarded for good, so it goes only if it was picked
+        // itself: never along with others in its conversation, nor they
+        // with it.
+        let picked: HashSet<usize> =
+            if self.marked.is_empty() { self.sel.into_iter().collect() } else { self.marked.iter().copied().collect() };
+        let is_draft = |i: usize| self.store.messages[i].folder == Role::Drafts;
+        let threads: HashSet<usize> =
+            picked.iter().filter(|&&i| !is_draft(i)).map(|&i| self.store.messages[i].thread).collect();
+        let ids: Vec<usize> = self
+            .targets()
+            .into_iter()
+            .filter(
+                |&i| if is_draft(i) { picked.contains(&i) } else { threads.contains(&self.store.messages[i].thread) },
+            )
+            .collect();
         let Some(&first) = ids.first() else { return };
         let n = ids.len();
         let label = match self.store.messages[first].folder {
@@ -3054,6 +3068,49 @@ pub(crate) mod tests {
         a.select_id(id);
         press(&mut a, "ctrl+d");
         assert!(a.store.messages[id].deleted);
+    }
+
+    #[test]
+    fn a_draft_goes_alone_from_its_conversation() {
+        let mut a = app();
+        let original = a.sel.unwrap();
+        for text in ["One", "Two", "Three"] {
+            a.select_id(original);
+            press(&mut a, "ctrl+r");
+            type_text(&mut a, text);
+            press(&mut a, "esc");
+        }
+        let n = a.store.messages.len();
+        let ids = [n - 3, n - 2, n - 1];
+        let thread = a.store.messages[original].thread;
+        assert!(
+            ids.iter().all(|&i| a.store.messages[i].folder == Role::Drafts && a.store.messages[i].thread == thread)
+        );
+        let left = |a: &App| ids.iter().filter(|&&i| !a.store.messages[i].deleted).count();
+        a.view = View::Threaded;
+        let drafts = a.store.folder_of(a.store.messages[original].account, Role::Drafts).unwrap();
+        a.select_folder(drafts);
+        // The first as well as one in the middle: only that one goes.
+        for id in ids {
+            a.select_id(id);
+            press(&mut a, "ctrl+d");
+            assert!(a.store.messages[id].deleted && left(&a) == 2);
+            press(&mut a, "ctrl+z");
+            assert_eq!(left(&a), 3);
+        }
+        // Those marked go, and no others.
+        a.marked = [ids[0], ids[2]].into_iter().collect();
+        press(&mut a, "ctrl+d");
+        assert!(left(&a) == 1 && !a.store.messages[ids[1]].deleted);
+        press(&mut a, "ctrl+z");
+        // Deleting the conversation where it's listed with its drafts, as in
+        // a search, leaves them.
+        a.search = Some(format!("subject:\"{}\"", a.store.messages[original].subject));
+        a.rebuild();
+        assert!(ids.iter().chain([&original]).all(|&i| a.row_of(i).is_some()));
+        a.select_id(original);
+        a.delete();
+        assert_eq!((a.store.messages[original].folder, left(&a)), (Role::Trash, 3));
     }
 
     #[test]

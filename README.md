@@ -399,7 +399,9 @@ says which version this is.
 - **Shift+↑ ↓** picks several · **Ctrl+A** picks them all
 - **Alt+A** puts a cursor in the message to select text with; see [Copying text](#copying-text)
 
-In threaded view, actions apply to the whole conversation. Actions without
+In threaded view, actions apply to the whole conversation, except that
+deleting a draft discards that draft alone, and deleting a conversation
+leaves its drafts. Actions without
 a key of their own (account settings, unsubscribe, spam, PGP keys and
 others) are listed at the end of **F1** and found by name in **Ctrl+K**;
 any of them can be given a key in `[keys]`.
