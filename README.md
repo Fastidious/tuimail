@@ -139,10 +139,10 @@ aliases = ["sales@example.com", "Ann Other <ann@example.com>"]
 "sales@example.com" = "The sales desk"   # left out, the account's; "", none at all
 ```
 
-A message's header says which of them it came to, after your name: "to Ann
-Other  ann@example.com". A reply goes out from that address, with that address's
-signature, and **Reply all** leaves every address of yours out. **← →** on
-From goes through them all. Your provider has to let you send from an alias:
+A message's header has the name you gave the address it came to: "to Ann
+Other". **Ctrl+H** shows the address itself, among all the headers. A reply goes
+out from that address, with that address's signature, and **Reply all** leaves
+every address of yours out. **← →** on From goes through them all. Your provider has to let you send from an alias:
 Gmail puts your own address back in unless it's set up there under "Send mail
 as", and a server that refuses leaves the message in the Outbox with its
 reason. An alias has a PGP key of its own, if you make or import one.

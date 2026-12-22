@@ -759,9 +759,9 @@ pub(crate) mod tests {
             [false, true].map(|full| {
                 a.full_header = full;
                 let screen = render_text(a, 140, 40);
-                let to = format!("to Sam Rivera  {}", a.store.accounts[a.store.messages[id].account].address);
-                assert!(screen.contains(&to), "{screen}");
-                screen.lines().any(|l| l.contains(&to) && l.contains(&mark))
+                let to = "to Sam Rivera";
+                assert!(screen.contains(to), "{screen}");
+                screen.lines().any(|l| l.contains(to) && l.contains(&mark))
             })
         };
         a.select_folder(unified);
@@ -920,7 +920,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_header_says_which_of_your_addresses_it_came_to() {
+    fn the_header_names_you_without_your_address() {
         use crate::data::{Addr, Alias, Role};
         let mut a = app(0, IconSet::Unicode, Depth::True, false);
         let id = a.msg_ids().into_iter().find(|&i| !a.store.messages[i].is_mine()).unwrap();
@@ -937,25 +937,24 @@ pub(crate) mod tests {
         };
         // An alias goes by its own name, or else by the account's, and not
         // by what the sender calls you.
-        for (sent, want) in [
-            (("SAM R", "Shop@alias.example"), "to Sam Rivera  Shop@alias.example"),
-            (("", "sam@alias.example"), "to Sammy  sam@alias.example"),
-        ] {
+        for (sent, want) in
+            [(("SAM R", "Shop@alias.example"), "to Sam Rivera"), (("", "sam@alias.example"), "to Sammy")]
+        {
             for text in to(&mut a, &[sent]) {
-                assert!(text.contains(want), "{want}: {text}");
+                assert!(text.contains(want) && !text.contains(sent.1), "{want}: {text}");
             }
         }
-        // Among many, the short header has you first, and the full one
-        // everybody as they were.
+        // Among many, the short header counts the rest, and the full one has
+        // everybody.
         let many: Vec<(String, String)> =
             (0..9).map(|i| (format!("Somebody Number{i}"), format!("s{i}@x.example"))).collect();
         let mut list: Vec<(&str, &str)> = many.iter().map(|(n, x)| (n.as_str(), x.as_str())).collect();
         list.push(("", "shop@alias.example"));
         let [short, full] = to(&mut a, &list);
-        assert!(short.contains("to Sam Rivera  shop@alias.example, Somebody Number0"), "{short}");
+        assert!(short.contains("to Somebody Number0, Somebody Number1"), "{short}");
         assert!(short.contains(" others"), "{short}");
         assert!(full.contains("to Somebody Number0, Somebody Number1,"), "{full}");
-        assert!(full.contains("Somebody Number8, Sam Rivera  shop@alias.example"), "{full}");
+        assert!(full.contains("Somebody Number8, Sam Rivera"), "{full}");
         // With no name anywhere, the address is enough, once.
         a.store.accounts[account].from_name.clear();
         for text in to(&mut a, &[("", "shop@alias.example")]) {
